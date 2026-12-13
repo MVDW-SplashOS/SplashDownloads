@@ -4,12 +4,32 @@ SplashOS Downloads: the list of everything you download, the rules that say
 where it goes, and the service the browser hands its downloads to. Written
 in Rust with GTK 4 and libadwaita.
 
-- **Any address**: the + button (`Ctrl+N`) takes a web address or a magnet
-  link and shows what it can be saved as. A video site gives *Video* or
-  *Audio Only* (yt-dlp, about 1800 sites). Any other address gives the file
-  itself (*Archive*, *Document*, …, with its name and size from the
-  server). A web page points you to the browser's `Ctrl+S`. Magnet links are
-  recognised, but torrents are not supported yet.
+- **Any address**: the + button (`Ctrl+N`) takes a web address, a magnet
+  link, or a `.torrent` or Metalink file, and shows what it can be saved as.
+  A video site gives *Video* or *Audio Only* (yt-dlp, about 1800 sites). Any
+  other address gives the file itself (*Archive*, *Document*, …, with its
+  name and size from the server). A web page points you to the browser's
+  `Ctrl+S`.
+- **Torrents**: magnet links and `.torrent` files (on the web or on this
+  computer) download with [librqbit](https://github.com/ikatson/rqbit), a
+  BitTorrent client built into Downloads: no daemon, nothing else to
+  install. A magnet link first gets the torrent's name and files from the
+  people sharing it. A torrent with one file goes into the folder by itself;
+  one with several gets a folder of its own. When it is complete, Downloads
+  stops sharing it and the files stay. *Retry* carries on from what is
+  there. Opening a magnet link or `.torrent` file anywhere (the browser,
+  Files) opens it in New Download.
+- **Parallel downloads from mirrors**: a big file (4 MB and up) whose server
+  sends it in pieces downloads over several connections at once. With
+  mirrors, the pieces come from all of them, so several slow mirrors make
+  one fast download: a fast mirror simply takes more pieces. Downloads finds
+  the mirrors itself (a server's `Link: rel=duplicate` headers, a Metalink
+  file the server points to, or a `.meta4`/`.metalink` file you open). You
+  can also add your own under *Mirrors*, or paste several addresses at once.
+  Each mirror is checked first: it must have the same file (by size) and
+  send pieces. A mirror that keeps failing is dropped, and the last pieces
+  are raced so a slow mirror cannot hold up the end. With a SHA-256 (from
+  Metalink or a `Digest` header) the file is checked when it is done.
 - **Rules**: the first enabled rule that fits a download picks its folder,
   whether to ask where to save it, the video quality, and whether to open it
   when done. A rule fits by site (`youtube.com`, `*.example.com`) and by
@@ -31,7 +51,10 @@ the system. The newer of the two copies is used.
 |------|------|
 | `src/manager.rs` | the downloads, yt-dlp runs, the detector, file downloads |
 | `src/address.rs` | what an address is, and what it can be saved as |
-| `src/http.rs` | plain HTTP(S) downloads, in a thread |
+| `src/http.rs` | HTTP(S): what an address is, its mirrors, plain downloads |
+| `src/parallel.rs` | one file in pieces, from several connections and mirrors |
+| `src/metalink.rs` | Metalink files (RFC 5854, and the older v3) |
+| `src/torrent.rs` | torrents, with librqbit in a tokio runtime of their own |
 | `src/ytdlp.rs` | yt-dlp: finding it, its command lines, its output |
 | `src/rules.rs`, `src/jobs.rs`, `src/kind.rs` | rules, the history, file types |
 | `src/service.rs` | the D-Bus interface |
@@ -50,10 +73,11 @@ Flatpak app needs `--talk-name=com.splashos.Downloads`.
 |---|---|
 | `Detect(s url) → a(sss)` | what a page can be saved as: `(id, label, extension)`, the suggestion first. Ids: `video`, `audio` (Downloads fetches them), `file` (the address is a file), `page`, `page-html` (the caller saves the page) |
 | `Plan(s url, s page_url, s file_name, s mime) → (s folder, b ask)` | where a download goes by the rules, and whether to show a save dialog |
-| `Fetch(s url, s choice, s path) → s id` | Downloads fetches `video`, `audio` (yt-dlp) or `file` (HTTP) into `path`. For yt-dlp, a file name of `%(title)s.mp4` is named after the video |
+| `Fetch(s url, s choice, s path) → s id` | Downloads fetches `video`, `audio` (yt-dlp), `file` (HTTP, from mirrors when it finds them) or `torrent` (a magnet link, or a `.torrent`'s address or path; into `path`'s folder) into `path`. For yt-dlp, a file name of `%(title)s.mp4` is named after the video |
 | `Track(s url, s page_url, s path, x total) → s id` | the caller downloads a file itself and reports with `Progress` |
 | `Progress(s id, x received, x total, x speed, s state)` | state: `running`, `done`, `failed`, `cancelled`; -1 for an unknown total |
 | `Show()` | show the window |
+| `org.freedesktop.Application.Open(as uris, a{sv})` | open magnet links, `.torrent` and Metalink files in New Download (the browser hands magnet links over this way) |
 | signal `Cancel(s id)` | the user cancelled a tracked download: stop it |
 
 ## Building
@@ -89,8 +113,11 @@ env -u WAYLAND_DISPLAY -u DISPLAY dbus-run-session -- xvfb-run -a cargo test --t
 The GUI test runs the service and the window on a private session bus. It
 covers the D-Bus calls, a yt-dlp download (a stand-in script), cancelling,
 the Cancel signal, the rule editor, and New Download for a video site, a file
-from a local server, and a magnet link. Without unsetting `WAYLAND_DISPLAY`
-its windows would open on your own desktop.
+from a local server, a big file from three mirrors (one its server names,
+one added by hand, one with another file that is left out), and a magnet
+link from a seeder on 127.0.0.1. Without unsetting `WAYLAND_DISPLAY` its
+windows would open on your own desktop. Everything runs offline: the
+torrent tests turn off the DHT and trackers and name their seeder.
 
 ## License
 

@@ -6,10 +6,15 @@
 //!               ( ) Audio Only   The sound track, without the picture
 //!               …or a spinner while looking, or a note (a web page, a
 //!               magnet link, an address that does not answer)
+//!     Mirrors   (for a file) the other places with it, each checked:
+//!               ✓ mirror.example.org                         [remove]
+//!               ⚠ old.example.net   Another file: 1.2 GB
+//!               [Add a mirror…                              ✓]
 //!     Folder    ~/Videos (by the rule "Videos")            [Change…]
 //!
-//! The manager decides what an address can be (Manager::inspect); new
-//! kinds of addresses (torrents) are new offers there, not changes here.
+//! The manager decides what an address can be (Manager::inspect): a video,
+//! a file (in pieces from every good mirror when it is big), a torrent.
+//! Pasting several addresses at once makes the others mirrors too.
 
 use crate::address::{Address, Inspection, Offer};
 use crate::gui::Window;
@@ -29,6 +34,11 @@ pub struct NewDownload {
     pub offers: adw::PreferencesGroup,
     pub folder: adw::ActionRow,
     place: adw::PreferencesGroup,
+    pub mirrors: adw::PreferencesGroup,
+    pub add_mirror: adw::EntryRow,
+    /// mirrors the user added
+    user_mirrors: RefCell<Vec<String>>,
+    mirror_rows: RefCell<Vec<adw::ActionRow>>,
     pub download: gtk::Button,
     /// the offers shown, with their check buttons
     pub choices: RefCell<Vec<(Offer, gtk::CheckButton)>>,
@@ -46,7 +56,7 @@ impl Window {
     /// Show New Download, with `text` (or an address on the clipboard).
     pub fn new_download(self: &Rc<Self>, text: &str) -> Rc<NewDownload> {
         let address = adw::EntryRow::builder()
-            .title("Web address or magnet link")
+            .title("Web address, magnet link or torrent")
             .input_purpose(gtk::InputPurpose::Url)
             .activates_default(false)
             .build();
@@ -65,6 +75,18 @@ impl Window {
             .visible(false)
             .build();
 
+        let mirrors = adw::PreferencesGroup::builder()
+            .title("Mirrors")
+            .description("Other places with the same file. Downloads fetches pieces from all of them at once, so several slow mirrors make one fast download.")
+            .visible(false)
+            .build();
+        let add_mirror = adw::EntryRow::builder()
+            .title("Add a mirror")
+            .input_purpose(gtk::InputPurpose::Url)
+            .show_apply_button(true)
+            .build();
+        mirrors.add(&add_mirror);
+
         let place = adw::PreferencesGroup::new();
         let folder = adw::ActionRow::builder()
             .title("Folder")
@@ -82,6 +104,7 @@ impl Window {
         let page = adw::PreferencesPage::new();
         page.add(&what);
         page.add(&offers);
+        page.add(&mirrors);
         page.add(&place);
 
         let header = adw::HeaderBar::builder()
@@ -102,7 +125,7 @@ impl Window {
         let dialog = adw::Dialog::builder()
             .title("New Download")
             .content_width(520)
-            .content_height(460)
+            .content_height(560)
             .child(&view)
             .default_widget(&download)
             .focus_widget(&address)
@@ -114,6 +137,10 @@ impl Window {
             offers,
             folder,
             place,
+            mirrors,
+            add_mirror,
+            user_mirrors: RefCell::default(),
+            mirror_rows: RefCell::default(),
             download,
             choices: RefCell::default(),
             inspection: RefCell::default(),
@@ -151,6 +178,28 @@ impl Window {
                 });
         });
         let weak = Rc::downgrade(&nd);
+        nd.add_mirror.connect_apply(move |e| {
+            let Some(nd) = weak.upgrade() else { return };
+            let text = e.text().to_string();
+            let mut added = false;
+            for w in text.split_whitespace() {
+                if let Some(Address::Web(u)) = Address::parse(w) {
+                    if !nd.user_mirrors.borrow().contains(&u) {
+                        nd.user_mirrors.borrow_mut().push(u);
+                        added = true;
+                    }
+                }
+            }
+            if added {
+                e.set_text("");
+                nd.changed(Duration::ZERO);
+            } else {
+                e.add_css_class("error");
+            }
+        });
+        nd.add_mirror
+            .connect_changed(|e| e.remove_css_class("error"));
+        let weak = Rc::downgrade(&nd);
         change.connect_clicked(move |_| {
             if let Some(nd) = weak.upgrade() {
                 nd.pick_folder();
@@ -185,7 +234,7 @@ impl Window {
                     let (Some(nd), Ok(Some(t))) = (weak.upgrade(), r) else {
                         return;
                     };
-                    if nd.address.text().is_empty() && Address::parse(&t).is_some() {
+                    if nd.address.text().is_empty() && crate::address::parse_many(&t).is_some() {
                         nd.address.set_text(t.trim());
                         nd.address.select_region(0, -1);
                         nd.changed(Duration::ZERO);
@@ -210,10 +259,11 @@ impl NewDownload {
         self.download.set_sensitive(false);
         self.inspection.borrow_mut().take();
         let text = self.address.text().to_string();
-        if Address::parse(&text).is_none() {
+        if crate::address::parse_many(&text).is_none() {
             self.show_rows(Vec::new());
             self.offers.set_visible(false);
             self.place.set_visible(false);
+            self.mirrors.set_visible(false);
             return;
         }
         let weak = Rc::downgrade(self);
@@ -238,7 +288,8 @@ impl NewDownload {
         self.show_rows(vec![looking.upcast()]);
         self.offers.set_visible(true);
         let weak = Rc::downgrade(self);
-        w.manager.inspect(text, move |i| {
+        let mirrors = self.user_mirrors.borrow().clone();
+        w.manager.inspect(text, &mirrors, move |i| {
             let Some(nd) = weak.upgrade() else { return };
             // typed on since: a newer look is coming
             if nd.generation.get() == generation {
@@ -268,6 +319,7 @@ impl NewDownload {
             check.connect_toggled(move |c| {
                 if let (true, Some(nd)) = (c.is_active(), weak.upgrade()) {
                     nd.update_folder();
+                    nd.update_mirrors();
                 }
             });
             rows.push(row.upcast());
@@ -288,10 +340,82 @@ impl NewDownload {
         }
         let any = !choices.is_empty();
         *self.choices.borrow_mut() = choices;
+        self.show_mirrors(&i);
         *self.inspection.borrow_mut() = Some(i);
         self.download.set_sensitive(any);
         self.place.set_visible(any);
         self.update_folder();
+        self.update_mirrors();
+    }
+
+    /// The mirrors found and added, each with what its check said.
+    fn show_mirrors(self: &Rc<Self>, i: &Inspection) {
+        for r in self.mirror_rows.borrow_mut().drain(..) {
+            self.mirrors.remove(&r);
+        }
+        let mut rows = Vec::new();
+        for (url, check) in &i.mirrors {
+            let host = crate::rules::host(url).unwrap_or_else(|| url.clone());
+            let row = adw::ActionRow::builder()
+                .title(glib::markup_escape_text(&host))
+                .subtitle(glib::markup_escape_text(match check {
+                    Ok(()) => url,
+                    Err(why) => why,
+                }))
+                .subtitle_lines(1)
+                .tooltip_text(url)
+                .build();
+            let (icon, css) = match check {
+                Ok(()) => ("emblem-ok-symbolic", "success"),
+                Err(_) => ("dialog-warning-symbolic", "warning"),
+            };
+            row.add_prefix(
+                &gtk::Image::builder()
+                    .icon_name(icon)
+                    .css_classes([css])
+                    .build(),
+            );
+            if self.user_mirrors.borrow().contains(url) {
+                let remove = gtk::Button::builder()
+                    .icon_name("list-remove-symbolic")
+                    .tooltip_text("Remove")
+                    .valign(gtk::Align::Center)
+                    .css_classes(["flat"])
+                    .build();
+                let (weak, url) = (Rc::downgrade(self), url.clone());
+                remove.connect_clicked(move |_| {
+                    if let Some(nd) = weak.upgrade() {
+                        nd.user_mirrors.borrow_mut().retain(|u| *u != url);
+                        nd.changed(Duration::ZERO);
+                    }
+                });
+                row.add_suffix(&remove);
+            }
+            self.mirrors.add(&row);
+            rows.push(row);
+        }
+        *self.mirror_rows.borrow_mut() = rows;
+    }
+
+    /// Mirrors are for files.
+    fn update_mirrors(&self) {
+        let file = self.chosen().is_some_and(|o| o.id == "file");
+        self.mirrors.set_visible(file);
+    }
+
+    /// The mirrors that passed their check.
+    pub fn usable_mirrors(&self) -> Vec<String> {
+        self.inspection
+            .borrow()
+            .as_ref()
+            .map(|i| {
+                i.mirrors
+                    .iter()
+                    .filter(|(_, r)| r.is_ok())
+                    .map(|(u, _)| u.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn show_rows(&self, rows: Vec<adw::PreferencesRow>) {
@@ -377,7 +501,10 @@ impl NewDownload {
         let Some(url) = self.inspection.borrow().as_ref().map(|i| i.url.clone()) else {
             return;
         };
-        match w.manager.start_offer(&url, &offer, &folder) {
+        match w
+            .manager
+            .start_offer(&url, &self.usable_mirrors(), &offer, &folder)
+        {
             Ok(_) => {
                 w.stack.set_visible_child_name("downloads");
                 self.dialog.close();

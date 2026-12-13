@@ -28,6 +28,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
 ureq = { version = "2", default-features = false, features = ["tls"] }
+librqbit = { version = "9", default-features = false, features = ["rust-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
+quick-xml = "0.37"
+sha2 = "0.10"
+url = "2"
 
 [profile.release]
 lto = true

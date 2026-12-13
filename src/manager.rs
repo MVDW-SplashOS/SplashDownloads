@@ -4,7 +4,8 @@
 //!
 //! Everything runs on the main loop: yt-dlp and the detector are
 //! `gio::Subprocess`es whose output is read asynchronously; files fetched
-//! over HTTP download in a thread (http.rs) whose counters are read here.
+//! over HTTP download in threads (http.rs, parallel.rs) and torrents in the
+//! torrent session (torrent.rs), whose counters are read here.
 //!
 //! SplashOS has yt-dlp, ffmpeg and QuickJS: they are assumed, not checked.
 
@@ -13,6 +14,7 @@ use crate::http::{self, Transfer};
 use crate::jobs::{History, Job, Source, State};
 use crate::kind::Kind;
 use crate::rules::{Decision, Dirs, Rules};
+use crate::torrent::{self, Torrents};
 use crate::ytdlp::{self, Choice, Line, Tool};
 use gtk::{gio, glib, prelude::*};
 use std::cell::{Cell, RefCell};
@@ -32,6 +34,8 @@ pub struct Config {
     pub rules_path: PathBuf,
     pub history_path: PathBuf,
     pub dirs: Dirs,
+    /// how torrents find peers
+    pub torrent: torrent::Options,
 }
 
 impl Config {
@@ -57,6 +61,7 @@ impl Config {
                 .unwrap_or_else(|| glib::user_data_dir().join("splash-downloads"))
                 .join("history.json"),
             dirs: Dirs::user(),
+            torrent: torrent::Options::default(),
         }
     }
 }
@@ -107,6 +112,8 @@ pub struct Manager {
     listeners: RefCell<Vec<Listener>>,
     runs: RefCell<HashMap<String, Run>>,
     fetching: RefCell<HashMap<String, Fetching>>,
+    torrents: Torrents,
+    torrenting: RefCell<HashMap<String, Arc<torrent::Progress>>>,
     detector: RefCell<Option<Detector>>,
     detector_timeout: RefCell<Option<glib::SourceId>>,
     next: Cell<u64>,
@@ -121,6 +128,7 @@ impl Manager {
     pub fn new(cfg: Config) -> Rc<Manager> {
         let rules = Rules::load(&cfg.rules_path, &cfg.dirs);
         let history = History::load(&cfg.history_path);
+        let torrents = Torrents::new(cfg.torrent.clone());
         let m = Rc::new(Manager {
             cfg,
             rules: RefCell::new(rules),
@@ -128,6 +136,8 @@ impl Manager {
             listeners: RefCell::default(),
             runs: RefCell::default(),
             fetching: RefCell::default(),
+            torrents,
+            torrenting: RefCell::default(),
             detector: RefCell::default(),
             detector_timeout: RefCell::default(),
             next: Cell::new(1),
@@ -276,12 +286,35 @@ impl Manager {
     }
 
     /// Download `url` into `path`: its video or audio with yt-dlp
-    /// (`choice` video, audio), or the file itself (file).
+    /// (`choice` video, audio), the file itself (file), or a torrent
+    /// (torrent: a magnet link, or a .torrent file's address or path; it
+    /// goes into `path`'s folder).
     pub fn fetch(&self, url: &str, choice: &str, path: &Path) -> Result<String, String> {
+        self.fetch_from(url, &[], choice, path)
+    }
+
+    /// [`Manager::fetch`], with more addresses of the same file to download
+    /// it from at the same time.
+    pub fn fetch_from(
+        &self,
+        url: &str,
+        mirrors: &[String],
+        choice: &str,
+        path: &Path,
+    ) -> Result<String, String> {
+        let web = url.starts_with("http://") || url.starts_with("https://");
         let source = match choice {
             "video" => Source::Video,
             "audio" => Source::Audio,
-            "file" if url.starts_with("http://") || url.starts_with("https://") => Source::File,
+            "file" if web || url.starts_with('/') => Source::File,
+            "torrent"
+                if web
+                    || url.starts_with("magnet:")
+                    || url.starts_with('/')
+                    || url.starts_with("file://") =>
+            {
+                Source::Torrent
+            }
             other => {
                 return Err(format!(
                     "\"{other}\" is not something Downloads fetches itself"
@@ -289,6 +322,7 @@ impl Manager {
             }
         };
         let mut job = Job::new(self.new_id(), source, url, url, path.to_path_buf());
+        job.mirrors = mirrors.to_vec();
         job.open_when_done = self.plan(url, url, &job.name(), "").open;
         let id = self.add(job);
         self.start(&id);
@@ -300,18 +334,41 @@ impl Manager {
 
     /// What the user typed can be saved as. Video sites are asked of yt-dlp;
     /// other web addresses of the server.
-    pub fn inspect(&self, input: &str, done: impl FnOnce(Inspection) + 'static) {
-        let Some(addr) = Address::parse(input) else {
+    /// Several addresses (separated by spaces or lines) are one file's
+    /// mirrors, as are `mirrors`.
+    pub fn inspect(
+        &self,
+        input: &str,
+        mirrors: &[String],
+        done: impl FnOnce(Inspection) + 'static,
+    ) {
+        let Some((addr, mut extra)) = address::parse_many(input) else {
             return done(Inspection {
                 url: input.trim().to_string(),
-                offers: Vec::new(),
-                note: None,
+                ..Default::default()
             });
         };
+        extra.extend(
+            mirrors
+                .iter()
+                .filter(|m| !extra.contains(m))
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
         if let Some(i) = address::other_offers(&addr) {
             return done(i);
         }
         let url = addr.url().to_string();
+        if let Address::MetalinkFile(_) = addr {
+            glib::spawn_future_local(async move {
+                let u = url.clone();
+                let found = gio::spawn_blocking(move || http::examine(&u, &extra))
+                    .await
+                    .unwrap_or_else(|_| Err("the check stopped".into()));
+                done(address::web_offers(&url, None, Some(found)));
+            });
+            return;
+        }
         self.ask_detector(
             &url.clone(),
             Box::new(move |extractor| {
@@ -320,23 +377,39 @@ impl Manager {
                 }
                 glib::spawn_future_local(async move {
                     let u = url.clone();
-                    let head = gio::spawn_blocking(move || http::probe(&u))
+                    let found = gio::spawn_blocking(move || http::examine(&u, &extra))
                         .await
                         .unwrap_or_else(|_| Err("the check stopped".into()));
-                    done(address::web_offers(&url, extractor.as_deref(), Some(head)));
+                    done(address::web_offers(&url, extractor.as_deref(), Some(found)));
                 });
             }),
         );
     }
 
-    /// Start what the user chose in New Download, into `folder`.
-    pub fn start_offer(&self, url: &str, offer: &Offer, folder: &Path) -> Result<String, String> {
-        let path = if offer.id == "file" {
-            free_path(folder, &offer.name)
-        } else {
-            folder.join(&offer.name)
+    /// Start what the user chose in New Download, into `folder`, with the
+    /// usable `mirrors` it found.
+    pub fn start_offer(
+        &self,
+        url: &str,
+        mirrors: &[String],
+        offer: &Offer,
+        folder: &Path,
+    ) -> Result<String, String> {
+        let path = match offer.id.as_str() {
+            "file" => free_path(folder, &offer.name),
+            // the torrent's own name, once its details come
+            "torrent" => torrent::target(
+                folder,
+                &torrent::Details {
+                    name: offer.name.clone(),
+                    size: -1,
+                    files: 0,
+                },
+            ),
+            _ => folder.join(&offer.name),
         };
-        self.fetch(url, &offer.id, &path)
+        let mirrors = if offer.id == "file" { mirrors } else { &[] };
+        self.fetch_from(url, mirrors, &offer.id, &path)
     }
 
     // -----------------------------------------------------------------------
@@ -345,7 +418,7 @@ impl Manager {
     fn start_file(&self, id: &str) {
         let Some(job) = self.job(id) else { return };
         let transfer = Transfer::new();
-        http::start(&job.url, &job.path, transfer.clone());
+        http::start(&job.url, &job.mirrors, &job.path, transfer.clone());
         self.fetching.borrow_mut().insert(
             id.to_string(),
             Fetching {
@@ -364,7 +437,7 @@ impl Manager {
 
     /// Read a file download's counters; false when it is over.
     fn file_tick(&self, id: &str) -> bool {
-        let (received, total, speed, result) = {
+        let (received, total, speed, result, sources, verifying) = {
             let mut f = self.fetching.borrow_mut();
             let Some(f) = f.get_mut(id) else { return false };
             let t = &f.transfer;
@@ -382,12 +455,16 @@ impl Manager {
                 t.total.load(Ordering::Relaxed),
                 speed,
                 t.take_result(),
+                t.sources.load(Ordering::Relaxed),
+                t.verifying.load(Ordering::Relaxed),
             )
         };
         let Some(result) = result else {
             self.change(id, |j| {
                 j.received = received;
                 j.total = total;
+                j.sources = sources;
+                j.preparing = verifying;
                 // smoothed: a jumpy speed makes a jumpy "time left"
                 j.speed = if j.speed > 0 {
                     (j.speed * 3 + speed) / 4
@@ -419,12 +496,83 @@ impl Manager {
     }
 
     // -----------------------------------------------------------------------
+    // Torrents
+
+    /// `resume`: Retry, into where it went before.
+    fn start_torrent(&self, id: &str, resume: bool) {
+        let Some(job) = self.job(id) else { return };
+        let folder = job
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.cfg.dirs.downloads.clone());
+        let _ = std::fs::create_dir_all(&folder);
+        let place = match resume {
+            true => torrent::Place::Resume(job.path.clone()),
+            false => torrent::Place::New(folder),
+        };
+        let progress = self.torrents.start(&job.url, place);
+        self.torrenting
+            .borrow_mut()
+            .insert(id.to_string(), progress);
+        self.change(id, |j| j.preparing = true);
+        let (weak, id) = (self.weak(), id.to_string());
+        glib::timeout_add_local(std::time::Duration::from_millis(300), move || {
+            match weak.upgrade() {
+                Some(m) if m.torrent_tick(&id) => glib::ControlFlow::Continue,
+                _ => glib::ControlFlow::Break,
+            }
+        });
+    }
+
+    /// Read a torrent's progress; false when it is over.
+    fn torrent_tick(&self, id: &str) -> bool {
+        let Some(p) = self.torrenting.borrow().get(id).cloned() else {
+            return false;
+        };
+        let s = p.snapshot();
+        let over = s.result.is_some();
+        if over {
+            self.torrenting.borrow_mut().remove(id);
+        }
+        let cancelled = p.cancel.load(Ordering::Relaxed);
+        self.change(id, |j| {
+            j.preparing = s.details.is_none() && !over;
+            if let Some(d) = &s.details {
+                j.total = d.size;
+            }
+            if let Some(path) = &s.path {
+                j.path = path.clone();
+            }
+            j.received = s.received;
+            j.speed = s.speed;
+            j.sources = s.peers;
+            match s.result {
+                None => {}
+                Some(_) if cancelled => j.state = State::Cancelled,
+                Some(Ok(path)) => {
+                    j.speed = 0;
+                    j.path = path;
+                    j.state = State::Done;
+                }
+                Some(Err(e)) => {
+                    j.speed = 0;
+                    fail(j, &e)
+                }
+            }
+        });
+        !over
+    }
+
+    // -----------------------------------------------------------------------
     // yt-dlp
 
     fn start(&self, id: &str) {
         let Some(job) = self.job(id) else { return };
-        if job.source == Source::File {
-            return self.start_file(id);
+        match job.source {
+            Source::File => return self.start_file(id),
+            Source::Torrent => return self.start_torrent(id, false),
+            _ => {}
         }
         let tool = self.cfg.ytdlp.clone();
         let decision = self.plan(&job.url, &job.page_url, &job.name(), "");
@@ -652,6 +800,11 @@ impl Manager {
                     f.transfer.cancel.store(true, Ordering::Relaxed);
                 }
             }
+            Source::Torrent => {
+                if let Some(p) = self.torrenting.borrow().get(id) {
+                    p.cancel.store(true, Ordering::Relaxed);
+                }
+            }
             Source::Video | Source::Audio => {
                 if let Some(run) = self.runs.borrow_mut().get_mut(id) {
                     run.cancelled = true;
@@ -676,7 +829,11 @@ impl Manager {
             j.received = 0;
             j.total = -1;
         });
-        self.start(id);
+        match job.source {
+            // its details came: it knows where it went
+            Source::Torrent if job.total >= 0 => self.start_torrent(id, true),
+            _ => self.start(id),
+        }
     }
 
     pub fn clear_finished(&self) {
@@ -705,6 +862,8 @@ impl Manager {
         for id in ids {
             self.cancel(&id);
         }
+        // torrents stop where they are: Retry carries on from there
+        self.torrents.shutdown();
     }
 
     /// Bring the user's copy of yt-dlp up to date; `done` gets the last line

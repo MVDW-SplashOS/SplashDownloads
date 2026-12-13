@@ -50,7 +50,12 @@ thread_local! {
 pub fn run() -> glib::ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let service = args.iter().any(|a| a == "--gapplication-service");
-    let app = App::new(APP_ID, gio::ApplicationFlags::empty(), Config::from_env);
+    // magnet links, .torrent and Metalink files open in New Download
+    let app = App::new(
+        APP_ID,
+        gio::ApplicationFlags::HANDLES_OPEN,
+        Config::from_env,
+    );
     let a = app.clone();
     glib::unix_signal_add_local(libc::SIGTERM, move || {
         a.quit();
@@ -61,6 +66,18 @@ pub fn run() -> glib::ExitCode {
         actions(app);
     });
     app.connect_activate(|app| show(app).window.present());
+    app.connect_open(|app, files, _| {
+        let w = show(app);
+        w.window.present();
+        for f in files {
+            // a magnet link stays as it is; a local file is its path
+            let address = f
+                .path()
+                .filter(|_| f.has_uri_scheme("file"))
+                .map_or_else(|| f.uri().to_string(), |p| p.display().to_string());
+            w.new_download(&address);
+        }
+    });
     let pass: Vec<&str> = args
         .iter()
         .take(1)
@@ -389,6 +406,8 @@ impl Window {
             Source::Video => Kind::Video,
             Source::Audio => Kind::Audio,
             Source::File => Kind::of(&job.name(), ""),
+            Source::Torrent if job.path.is_dir() => Kind::Other,
+            Source::Torrent => Kind::of(&job.name(), ""),
             Source::Browser => Kind::of(&job.name(), ""),
         };
         r.icon.set_icon_name(Some(kind.icon()));

@@ -17,8 +17,10 @@ pub enum Source {
     Video,
     /// yt-dlp, only the audio
     Audio,
-    /// a file Downloads fetches itself (HTTP)
+    /// a file Downloads fetches itself (HTTP), maybe from several mirrors
     File,
+    /// a magnet link or .torrent (librqbit)
+    Torrent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +63,15 @@ pub struct Job {
     /// unix seconds
     pub started: i64,
     pub open_when_done: bool,
+    /// more addresses of the same file, from the user (File)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirrors: Vec<String>,
+    /// what it comes from right now: mirrors (File) or peers (Torrent)
+    #[serde(skip)]
+    pub sources: usize,
+    /// checking the checksum, or a torrent getting its details
+    #[serde(skip)]
+    pub preparing: bool,
 }
 
 impl Job {
@@ -78,6 +89,9 @@ impl Job {
             error: String::new(),
             started: glib::real_time() / 1_000_000,
             open_when_done: false,
+            mirrors: Vec::new(),
+            sources: 0,
+            preparing: false,
         }
     }
 
@@ -90,6 +104,10 @@ impl Job {
     /// The line under the name.
     pub fn status(&self) -> String {
         match self.state {
+            State::Running if self.preparing => match self.source {
+                Source::Torrent => "Getting the torrent’s details…".into(),
+                _ => "Checking the file…".into(),
+            },
             State::Running => {
                 let mut s = if self.total > 0 {
                     format!("{} of {}", size(self.received), size(self.total))
@@ -100,6 +118,12 @@ impl Job {
                 };
                 if self.speed > 0 {
                     s.push_str(&format!(" — {}/s", size(self.speed)));
+                    match (self.source, self.sources) {
+                        (Source::File, n) if n > 1 => s.push_str(&format!(" from {n} mirrors")),
+                        (Source::Torrent, 1) => s.push_str(" from 1 peer"),
+                        (Source::Torrent, n) if n > 1 => s.push_str(&format!(" from {n} peers")),
+                        _ => {}
+                    }
                     if self.total > self.received {
                         s.push_str(&format!(
                             ", {} left",
@@ -222,6 +246,20 @@ mod tests {
         j.total = 40_100_000;
         j.speed = 2_000_000;
         assert_eq!(j.status(), "12.3 MB of 40.1 MB — 2.0 MB/s, 13 s left");
+        j.source = Source::File;
+        j.sources = 3;
+        assert_eq!(
+            j.status(),
+            "12.3 MB of 40.1 MB — 2.0 MB/s from 3 mirrors, 13 s left"
+        );
+        j.source = Source::Torrent;
+        assert_eq!(
+            j.status(),
+            "12.3 MB of 40.1 MB — 2.0 MB/s from 3 peers, 13 s left"
+        );
+        j.preparing = true;
+        assert_eq!(j.status(), "Getting the torrent’s details…");
+        j.preparing = false;
         assert!((j.fraction().unwrap() - 0.3067).abs() < 0.001);
         j.total = -1;
         assert_eq!(j.fraction(), None);

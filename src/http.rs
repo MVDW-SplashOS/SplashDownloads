@@ -4,12 +4,12 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// What the server says about an address, before downloading it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Head {
     /// after redirects
     pub url: String,
@@ -17,6 +17,13 @@ pub struct Head {
     pub mime: String,
     /// -1: not known
     pub size: i64,
+    /// it answers range requests: the file can be fetched in pieces
+    pub ranges: bool,
+    /// other addresses of the same file (Metalink/HTTP `rel=duplicate`, or
+    /// from a Metalink file), best first
+    pub mirrors: Vec<String>,
+    /// lowercase hex, from a `Digest` header or a Metalink file
+    pub sha256: Option<String>,
 }
 
 fn agent() -> ureq::Agent {
@@ -28,7 +35,11 @@ fn agent() -> ureq::Agent {
 }
 
 fn get(url: &str) -> Result<ureq::Response, String> {
-    match agent().get(url).call() {
+    call(agent().get(url))
+}
+
+fn call(req: ureq::Request) -> Result<ureq::Response, String> {
+    match req.call() {
         Ok(r) => Ok(r),
         Err(ureq::Error::Status(code, r)) => {
             Err(format!("The server answered {code} {}", r.status_text()))
@@ -39,25 +50,188 @@ fn get(url: &str) -> Result<ureq::Response, String> {
     }
 }
 
-/// Ask the server what `url` is (a GET whose body is not read: many
-/// servers answer HEAD badly).
+/// Ask the server what `url` is: a GET for `bytes=0-` whose body is not
+/// read (many servers answer HEAD badly). A 206 says it can be fetched in
+/// pieces. Redirects are followed here, so the mirror headers of each step
+/// are seen (MirrorBrain and mirrorbits send them on the redirect).
 pub fn probe(url: &str) -> Result<Head, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(60))
+        .redirects(0)
+        .user_agent(concat!("SplashOS-Downloads/", env!("CARGO_PKG_VERSION")))
+        .build();
+    let mut url = url.to_string();
+    let mut links: Vec<Link> = Vec::new();
+    let mut sha256 = None;
+    for _ in 0..10 {
+        let r = call(
+            agent
+                .get(&url)
+                .set("Range", "bytes=0-")
+                .set("Want-Digest", "SHA-256"),
+        )?;
+        for h in r.all("link") {
+            links.extend(parse_links(h, &url));
+        }
+        sha256 = sha256.or_else(|| r.header("digest").and_then(digest_sha256));
+        if (300..400).contains(&r.status()) {
+            let to = r
+                .header("location")
+                .ok_or("A redirect without a place to go")?;
+            url = url::Url::parse(&url)
+                .and_then(|b| b.join(to))
+                .map_err(|e| e.to_string())?
+                .to_string();
+            continue;
+        }
+        let mut head = head_of(&r);
+        head.sha256 = sha256;
+        let me = head.url.clone();
+        head.mirrors = links
+            .iter()
+            .filter(|l| l.rel == "duplicate" && l.url != me)
+            .map(|l| l.url.clone())
+            .collect();
+        head.mirrors.dedup();
+        // a Metalink describing the file: its mirrors and checksum
+        if let Some(meta) = links
+            .iter()
+            .find(|l| l.rel == "describedby" && l.kind.contains("metalink"))
+        {
+            if let Ok(files) = fetch_metalink(&meta.url) {
+                if let Some(f) = files
+                    .into_iter()
+                    .find(|f| f.size < 0 || f.size == head.size)
+                {
+                    head.sha256 = head.sha256.or(f.sha256);
+                    for u in f.urls {
+                        if u != me && !head.mirrors.contains(&u) {
+                            head.mirrors.push(u);
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(head);
+    }
+    Err("Too many redirects".into())
+}
+
+/// A Metalink file's contents (at most 4 MB).
+pub fn fetch_metalink(url: &str) -> Result<Vec<crate::metalink::MetaFile>, String> {
     let r = get(url)?;
-    Ok(head_of(&r))
+    let mut body = String::new();
+    r.into_reader()
+        .take(4 << 20)
+        .read_to_string(&mut body)
+        .map_err(|e| e.to_string())?;
+    crate::metalink::parse(&body)
 }
 
 fn head_of(r: &ureq::Response) -> Head {
     let url = r.get_url().to_string();
     let disposition = r.header("content-disposition").and_then(disposition_name);
+    let ranges = r.status() == 206;
+    let size = if ranges {
+        // Content-Range: bytes 0-999/1000
+        r.header("content-range")
+            .and_then(|c| c.rsplit_once('/'))
+            .and_then(|(_, t)| t.trim().parse().ok())
+    } else {
+        r.header("content-length")
+            .and_then(|l| l.trim().parse().ok())
+    };
     Head {
         name: disposition.unwrap_or_else(|| name_from_url(&url)),
         mime: r.content_type().to_ascii_lowercase(),
-        size: r
-            .header("content-length")
-            .and_then(|l| l.trim().parse().ok())
-            .unwrap_or(-1),
+        size: size.unwrap_or(-1),
+        ranges: ranges && size.is_some(),
         url,
+        ..Default::default()
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Link {
+    url: String,
+    rel: String,
+    kind: String,
+}
+
+/// `Link: <https://m1/x.iso>; rel=duplicate; pri=1, <x.meta4>; rel=describedby; type="application/metalink4+xml"`
+fn parse_links(header: &str, base: &str) -> Vec<Link> {
+    let mut out = Vec::new();
+    let mut rest = header;
+    while let Some(start) = rest.find('<') {
+        let Some(end) = rest[start..].find('>') else {
+            break;
+        };
+        let target = &rest[start + 1..start + end];
+        rest = &rest[start + end + 1..];
+        let params_end = rest
+            .find('<')
+            .map_or(rest.len(), |n| rest[..n].rfind(',').unwrap_or(n));
+        let (mut rel, mut kind) = (String::new(), String::new());
+        for p in rest[..params_end].split(';') {
+            if let Some((k, v)) = p.split_once('=') {
+                let v = v.trim().trim_matches('"').to_ascii_lowercase();
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "rel" => rel = v,
+                    "type" => kind = v,
+                    _ => {}
+                }
+            }
+        }
+        if let Ok(u) = url::Url::parse(base).and_then(|b| b.join(target)) {
+            if matches!(u.scheme(), "http" | "https") {
+                out.push(Link {
+                    url: u.to_string(),
+                    rel,
+                    kind,
+                });
+            }
+        }
+        rest = &rest[params_end..];
+    }
+    out
+}
+
+/// `Digest: SHA-256=<base64>` (RFC 3230) as lowercase hex.
+fn digest_sha256(header: &str) -> Option<String> {
+    header.split(',').find_map(|part| {
+        let (alg, value) = part.trim().split_once('=')?;
+        if !alg.eq_ignore_ascii_case("sha-256") {
+            return None;
+        }
+        let bytes = base64_decode(value.trim())?;
+        (bytes.len() == 32).then(|| bytes.iter().map(|b| format!("{b:02x}")).collect())
+    })
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0);
+    for c in s.trim_end_matches('=').bytes() {
+        acc = (acc << 6) | val(c)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
 }
 
 /// The file name a `Content-Disposition` header gives, made safe.
@@ -92,7 +266,7 @@ pub fn name_from_url(url: &str) -> String {
     })
 }
 
-fn percent_decode(s: &str) -> String {
+pub fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -136,6 +310,12 @@ pub struct Transfer {
     /// -1: not known
     pub total: AtomicI64,
     pub cancel: AtomicBool,
+    /// mirrors in use (parallel downloads; 0 for one plain stream)
+    pub sources: AtomicUsize,
+    /// connections in use
+    pub connections: AtomicUsize,
+    /// checking the SHA-256 at the end
+    pub verifying: AtomicBool,
     /// set once, when it ends: the file, or what went wrong
     pub result: Mutex<Option<Result<PathBuf, String>>>,
 }
@@ -160,10 +340,15 @@ pub fn part_path(path: &Path) -> PathBuf {
 }
 
 /// Download `url` to `path` in a thread; `t` tells how far it is.
-pub fn start(url: &str, path: &Path, t: Arc<Transfer>) {
-    let (url, path) = (url.to_string(), path.to_path_buf());
+/// `mirrors` are more addresses of the same file (the user's). A server
+/// that sends pieces of a big file gets several connections, and with
+/// mirrors (the user's, or ones the server names) the pieces come from all
+/// of them: see parallel.rs. A Metalink address downloads the file it
+/// describes, from its mirrors.
+pub fn start(url: &str, mirrors: &[String], path: &Path, t: Arc<Transfer>) {
+    let (url, mirrors, path) = (url.to_string(), mirrors.to_vec(), path.to_path_buf());
     std::thread::spawn(move || {
-        let r = download(&url, &path, &t);
+        let r = fetch(&url, &mirrors, &path, &t);
         if r.is_err() || t.cancel.load(Ordering::Relaxed) {
             let _ = std::fs::remove_file(part_path(&path));
         }
@@ -171,6 +356,185 @@ pub fn start(url: &str, path: &Path, t: Arc<Transfer>) {
             *slot = Some(r.map(|_| path));
         }
     });
+}
+
+/// A mirror (the user's or the server's) and whether it can be used: it
+/// has the same file and sends pieces of it.
+pub type MirrorCheck = (String, Result<(), String>);
+
+/// What an address is, looked at closely: its file, a torrent's contents,
+/// the mirrors that have it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    /// the file (for a Metalink: the file it describes, at its best mirror)
+    pub head: Head,
+    /// it is a .torrent file with these contents
+    pub torrent: Option<crate::torrent::Details>,
+    /// it is a Metalink file
+    pub metalink: bool,
+    pub mirrors: Vec<MirrorCheck>,
+}
+
+impl Found {
+    /// The mirrors that can be used.
+    pub fn usable(&self) -> Vec<String> {
+        self.mirrors
+            .iter()
+            .filter(|(_, r)| r.is_ok())
+            .map(|(u, _)| u.clone())
+            .collect()
+    }
+
+    /// It downloads in pieces, from several connections or mirrors.
+    pub fn parallel(&self) -> bool {
+        self.head.ranges && self.head.size >= crate::parallel::MIN_SIZE
+    }
+}
+
+/// Look at `url` closely; `extra` are mirrors the user named. `url` may
+/// also be a Metalink file on this computer (an absolute path).
+pub fn examine(url: &str, extra: &[String]) -> Result<Found, String> {
+    let head = if url.starts_with('/') {
+        Head {
+            url: url.into(),
+            name: name_from_url(&format!("file://{url}")),
+            mime: "application/metalink4+xml".into(),
+            size: -1,
+            ..Default::default()
+        }
+    } else {
+        probe(url)?
+    };
+    let mut found = Found::default();
+    let mut candidates = Vec::new();
+    if crate::metalink::is_metalink(&head.mime, &head.name) {
+        let files = if url.starts_with('/') {
+            let text =
+                std::fs::read_to_string(url).map_err(|e| format!("Cannot read {url}: {e}"))?;
+            crate::metalink::parse(&text)?
+        } else {
+            fetch_metalink(&head.url)?
+        };
+        let f = files
+            .into_iter()
+            .next()
+            .ok_or("The Metalink file is empty")?;
+        // the first mirror that answers is the main one
+        let (i, mut first) = f
+            .urls
+            .iter()
+            .enumerate()
+            .find_map(|(i, u)| probe(u).ok().map(|h| (i, h)))
+            .ok_or("None of the Metalink file’s mirrors answers")?;
+        first.sha256 = first.sha256.or(f.sha256.clone());
+        if let Some(name) = safe_name(&f.name) {
+            first.name = name;
+        }
+        candidates.extend(f.urls[i + 1..].iter().cloned());
+        candidates.extend(first.mirrors.iter().cloned());
+        found.head = first;
+        found.metalink = true;
+    } else if is_torrent_file(&head.mime, &head.name) {
+        let mut bytes = Vec::new();
+        get(&head.url)?
+            .into_reader()
+            .take(16 << 20)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        found.torrent = crate::torrent::details_of_file(&bytes).ok();
+        found.head = head;
+    } else {
+        candidates.extend(head.mirrors.iter().cloned());
+        found.head = head;
+    }
+    candidates.extend(extra.iter().cloned());
+    found.mirrors = if found.parallel() {
+        check_mirrors(&found.head, &candidates)
+    } else {
+        // only the user's: the server's are not worth a word then
+        extra
+            .iter()
+            .map(|u| {
+                (
+                    u.clone(),
+                    Err("The main address does not send the file in pieces".to_string()),
+                )
+            })
+            .collect()
+    };
+    Ok(found)
+}
+
+/// Is this a .torrent file, by its type or name?
+pub fn is_torrent_file(mime: &str, name: &str) -> bool {
+    mime == "application/x-bittorrent" || name.to_ascii_lowercase().ends_with(".torrent")
+}
+
+/// Ask each mirror (in parallel) whether it has `head`'s file: the same
+/// size, sent in pieces.
+pub fn check_mirrors(head: &Head, candidates: &[String]) -> Vec<MirrorCheck> {
+    let mut seen = vec![head.url.clone()];
+    let checks: Vec<_> = candidates
+        .iter()
+        .filter(|u| {
+            let new = !seen.contains(u);
+            seen.push((*u).clone());
+            new
+        })
+        .take(crate::parallel::MAX_CONNECTIONS * 2)
+        .map(|u| {
+            let (url, size) = (u.clone(), head.size);
+            let check = std::thread::spawn(move || {
+                let h = probe(&url)?;
+                if h.size != size {
+                    let other = if h.size < 0 {
+                        "a file of unknown size".into()
+                    } else {
+                        crate::jobs::size(h.size)
+                    };
+                    return Err(format!("Another file: {other}"));
+                }
+                if !h.ranges {
+                    return Err("Does not send the file in pieces".into());
+                }
+                Ok(())
+            });
+            (u.clone(), check)
+        })
+        .collect();
+    checks
+        .into_iter()
+        .map(|(u, c)| {
+            (
+                u,
+                c.join().unwrap_or_else(|_| Err("The check stopped".into())),
+            )
+        })
+        .collect()
+}
+
+fn fetch(url: &str, mirrors: &[String], path: &Path, t: &Arc<Transfer>) -> Result<(), String> {
+    let found = examine(url, mirrors)?;
+    let head = &found.head;
+    if found.parallel() {
+        let mut sources = vec![head.url.clone()];
+        sources.extend(found.usable());
+        crate::parallel::download(&sources, head.size as u64, path, t)?;
+    } else {
+        download(&head.url, path, t)?;
+    }
+    if let Some(want) = &head.sha256 {
+        t.verifying.store(true, Ordering::Relaxed);
+        let got = crate::parallel::sha256_of(path)?;
+        t.verifying.store(false, Ordering::Relaxed);
+        if &got != want {
+            let _ = std::fs::remove_file(path);
+            return Err(
+                "The file is damaged: its SHA-256 checksum is not the one the server gave".into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn download(url: &str, path: &Path, t: &Transfer) -> Result<(), String> {
@@ -245,12 +609,45 @@ mod tests {
         assert_eq!(part_path(Path::new("/d/a.zip")), Path::new("/d/a.zip.part"));
     }
 
-    /// A one-request server: the headers, then `body`.
+    #[test]
+    fn mirror_headers() {
+        let links = parse_links(
+            r#"<https://m1.example/x.iso>; rel=duplicate; pri=1; geo=de, </x.iso.meta4>; rel=describedby; type="application/metalink4+xml", <ftp://m3/x.iso>; rel=duplicate"#,
+            "https://main.example/pub/x.iso",
+        );
+        assert_eq!(
+            links,
+            [
+                Link {
+                    url: "https://m1.example/x.iso".into(),
+                    rel: "duplicate".into(),
+                    kind: String::new()
+                },
+                Link {
+                    url: "https://main.example/x.iso.meta4".into(),
+                    rel: "describedby".into(),
+                    kind: "application/metalink4+xml".into()
+                },
+            ]
+        );
+        // sha256("hello")
+        assert_eq!(
+            digest_sha256("MD5=abc, SHA-256=LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=")
+                .as_deref(),
+            Some("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+        );
+        assert_eq!(digest_sha256("SHA-256=short"), None);
+        assert!(
+            is_torrent_file("application/x-bittorrent", "x") && is_torrent_file("", "A.TORRENT")
+        );
+    }
+
+    /// A server for a few requests: the headers, then `body`.
     fn serve(headers: &'static str, body: Vec<u8>) -> String {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         std::thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..4 {
                 let Ok((mut s, _)) = l.accept() else { return };
                 let mut r = std::io::BufReader::new(s.try_clone().unwrap());
                 let mut line = String::new();
@@ -281,7 +678,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("splash-http-{}", std::process::id()));
         let path = dir.join("big.zip");
         let t = Transfer::new();
-        start(&url, &path, t.clone());
+        start(&url, &[], &path, t.clone());
         let end = std::time::Instant::now() + Duration::from_secs(10);
         let r = loop {
             if let Some(r) = t.take_result() {

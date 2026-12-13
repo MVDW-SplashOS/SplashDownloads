@@ -7,9 +7,13 @@ pub mod http;
 pub mod jobs;
 pub mod kind;
 pub mod manager;
+pub mod metalink;
 pub mod newdl;
+pub mod parallel;
 pub mod rules;
 pub mod service;
+pub mod testsupport;
+pub mod torrent;
 // The shared SplashOS template (same file in every app): keep it verbatim.
 pub mod ui;
 pub mod ytdlp;

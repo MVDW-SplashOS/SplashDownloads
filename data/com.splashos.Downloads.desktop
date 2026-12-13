@@ -1,11 +1,12 @@
 [Desktop Entry]
 Type=Application
 Name=Downloads
-Comment=Files, videos and music you download, and the rules where they go
-Exec=splash-downloads
+Comment=Files, videos, music and torrents you download, and the rules where they go
+Exec=splash-downloads %U
 Icon=com.splashos.Downloads
 Terminal=false
 Categories=GTK;Network;FileTransfer;
-Keywords=download;video;youtube;yt-dlp;music;save;rules;
+Keywords=download;video;youtube;yt-dlp;music;save;rules;torrent;magnet;bittorrent;mirror;metalink;
+MimeType=x-scheme-handler/magnet;application/x-bittorrent;application/metalink4+xml;application/metalink+xml;
 StartupNotify=true
 DBusActivatable=true

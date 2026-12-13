@@ -14,6 +14,7 @@ use splash_downloads::manager::Config;
 use splash_downloads::newdl::NewDownload;
 use splash_downloads::rules::{Dirs, Quality};
 use splash_downloads::ytdlp::Tool;
+use splash_downloads::{testsupport, torrent};
 use std::cell::RefCell;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -105,7 +106,10 @@ fn call(
     r
 }
 
-fn run(app: &App, root: &Path) {
+/// A magnet link and the files it has.
+type Seeded = (String, Vec<(&'static str, Vec<u8>)>);
+
+fn run(app: &App, root: &Path, seeded: &Seeded) {
     let m = app.manager();
     let home = root.join("home");
     let bus = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>).unwrap();
@@ -436,11 +440,89 @@ fn run(app: &App, root: &Path) {
             .is_some_and(|j| j.state == State::Done && j.path == second)
     });
 
-    // ---- New Download: what it cannot fetch (yet)
-    let nd = w.new_download("magnet:?xt=urn:btih:0123456789abcdef&dn=linux.iso");
+    // ---- New Download: a big file from three mirrors at once: the one
+    // typed, one its server names (Link: rel=duplicate), one added by hand
+    let big: Vec<u8> = (0..6u32 << 20)
+        .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
+        .collect();
+    let big = std::sync::Arc::new(big);
+    let named = testsupport::mirror(big.clone(), true, 20, None, vec![]);
+    let typed = testsupport::mirror(big.clone(), true, 20, None, vec![named.clone()]);
+    let other = testsupport::mirror(std::sync::Arc::new(vec![1; 100]), true, 0, None, vec![]);
+    let added = testsupport::mirror(big.clone(), true, 20, None, vec![]);
+    let nd = w.new_download(&typed);
+    spin("the file offer", || nd.inspection.borrow().is_some());
+    assert!(nd.mirrors.is_visible(), "a file: mirrors can be added");
+    assert_eq!(
+        nd.choices.borrow()[0].0.detail,
+        "disk.img — 6.3 MB, from 2 places at once"
+    );
+    // added by hand: one with another file, one with this file
+    nd.add_mirror.set_text(&format!("{other} {added}"));
+    nd.add_mirror.emit_by_name::<()>("apply", &[]);
+    spin("the mirrors checked", || {
+        nd.inspection
+            .borrow()
+            .as_ref()
+            .is_some_and(|i| i.mirrors.len() == 3)
+    });
+    let i = nd.inspection.borrow().clone().unwrap();
+    assert_eq!(i.mirrors[0], (named.clone(), Ok(())));
+    assert_eq!(
+        i.mirrors[1],
+        (other.clone(), Err("Another file: 100 bytes".into()))
+    );
+    assert_eq!(i.mirrors[2], (added.clone(), Ok(())));
+    assert_eq!(
+        nd.choices.borrow()[0].0.detail,
+        "disk.img — 6.3 MB, from 3 places at once"
+    );
+    nd.start();
+    let file = home.join("Downloads/disk.img");
+    spin("the file from three mirrors", || {
+        w.manager
+            .history
+            .borrow()
+            .jobs
+            .first()
+            .is_some_and(|j| j.state == State::Done && j.path == file)
+    });
+    assert_eq!(std::fs::read(&file).unwrap(), *big);
+    assert_eq!(w.manager.history.borrow().jobs[0].mirrors, [named, added]);
+
+    // ---- New Download: a magnet link, from a seeder on this machine
+    let nd = w.new_download(&seeded.0);
+    spin("the torrent offer", || nd.inspection.borrow().is_some());
+    assert_eq!(titles(&nd), ["Torrent"]);
+    assert_eq!(
+        nd.choices.borrow()[0].0.detail,
+        "photos, from the people sharing it"
+    );
+    assert!(!nd.mirrors.is_visible());
+    nd.start();
+    let folder = home.join("Downloads/photos");
+    spin("the torrent", || {
+        w.manager
+            .history
+            .borrow()
+            .jobs
+            .first()
+            .is_some_and(|j| j.state == State::Done && j.path == folder)
+    });
+    for (name, data) in &seeded.1 {
+        assert_eq!(&std::fs::read(folder.join(name)).unwrap(), data, "{name}");
+    }
+    let j = w.manager.history.borrow().jobs[0].clone();
+    assert_eq!(
+        (j.total, j.status()),
+        (450_000, "Done — 450 kB".to_string())
+    );
+
+    // ---- New Download: what it cannot fetch
+    let nd = w.new_download("ftp://example.com/x");
     spin("the note", || nd.inspection.borrow().is_some());
     let i = nd.inspection.borrow().clone().unwrap();
-    assert!(i.offers.is_empty() && i.note.unwrap().contains("not supported yet"));
+    assert!(i.offers.is_empty() && i.note.unwrap().contains("cannot fetch"));
     assert!(!nd.download.is_sensitive());
     nd.address.set_text("not an address");
     settle();
@@ -502,6 +584,26 @@ fn main() {
     let ytdlp = script(&root, "yt-dlp", YTDLP);
     let detect = script(&root, "detect", DETECT);
     let state = root.join("state");
+
+    // a torrent shared on this machine only
+    let photos = root.join("seed/photos");
+    std::fs::create_dir_all(photos.join("day 2")).unwrap();
+    let files: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "one.jpg",
+            (0..250_000u32).map(|i| (i % 253) as u8).collect(),
+        ),
+        (
+            "day 2/two.jpg",
+            (0..200_000u32).map(|i| (i % 249) as u8).collect(),
+        ),
+    ];
+    for (name, data) in &files {
+        std::fs::write(photos.join(name), data).unwrap();
+    }
+    let (_seeder_rt, seeder, magnet, _) = testsupport::seed(&photos);
+    let seeded: Seeded = (format!("{magnet}&dn=photos"), files);
+
     let cfg = move || Config {
         ytdlp: Tool {
             cmd: vec!["sh".into(), ytdlp],
@@ -516,6 +618,12 @@ fn main() {
             music: home.join("Music"),
             home,
         },
+        torrent: torrent::Options {
+            dht: false,
+            trackers: false,
+            local_discovery: false,
+            peers: vec![seeder],
+        },
     };
     let app = App::new(ID, gio::ApplicationFlags::empty(), cfg);
     let failed = Rc::new(std::cell::Cell::new(true));
@@ -525,7 +633,7 @@ fn main() {
         let hold = app.hold();
         let app = app.downcast_ref::<App>().unwrap();
         eprintln!("gui: service and window");
-        run(app, &r);
+        run(app, &r, &seeded);
         f.set(false);
         drop(hold);
         app.quit();
