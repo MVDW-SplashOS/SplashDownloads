@@ -4,8 +4,9 @@
 //!
 //! Everything runs on the main loop: yt-dlp and the detector are
 //! `gio::Subprocess`es whose output is read asynchronously; files fetched
-//! over HTTP download in threads (http.rs, parallel.rs) and torrents in the
-//! torrent session (torrent.rs), whose counters are read here.
+//! over HTTP download in threads (http.rs, parallel.rs), torrents in the
+//! torrent session (torrent.rs) and NZBs from the news server in threads
+//! (usenet.rs), whose counters are read here.
 //!
 //! SplashOS has yt-dlp, ffmpeg and QuickJS: they are assumed, not checked.
 
@@ -15,6 +16,7 @@ use crate::jobs::{History, Job, Source, State};
 use crate::kind::Kind;
 use crate::rules::{Decision, Dirs, Rules};
 use crate::torrent::{self, Torrents};
+use crate::usenet;
 use crate::ytdlp::{self, Choice, Line, Tool};
 use gtk::{gio, glib, prelude::*};
 use std::cell::{Cell, RefCell};
@@ -36,6 +38,10 @@ pub struct Config {
     pub dirs: Dirs,
     /// how torrents find peers
     pub torrent: torrent::Options,
+    /// Downloads' app settings, as Settings writes them (the news server)
+    pub settings_path: PathBuf,
+    /// what repairs and unpacks Usenet downloads
+    pub usenet: usenet::Tools,
 }
 
 impl Config {
@@ -62,6 +68,9 @@ impl Config {
                 .join("history.json"),
             dirs: Dirs::user(),
             torrent: torrent::Options::default(),
+            settings_path: glib::user_config_dir()
+                .join("splashos/settings/com.splashos.Downloads.json"),
+            usenet: usenet::Tools::default(),
         }
     }
 }
@@ -93,6 +102,9 @@ struct Fetching {
     last: (i64, std::time::Instant),
 }
 
+/// A Usenet download in progress, and its last count (for the speed).
+type Usenetting = (Arc<usenet::Progress>, (i64, std::time::Instant));
+
 /// A yt-dlp download in progress.
 struct Run {
     process: gio::Subprocess,
@@ -114,6 +126,8 @@ pub struct Manager {
     fetching: RefCell<HashMap<String, Fetching>>,
     torrents: Torrents,
     torrenting: RefCell<HashMap<String, Arc<torrent::Progress>>>,
+    /// Usenet downloads, and their last count for the speed
+    usenetting: RefCell<HashMap<String, Usenetting>>,
     detector: RefCell<Option<Detector>>,
     detector_timeout: RefCell<Option<glib::SourceId>>,
     next: Cell<u64>,
@@ -138,6 +152,7 @@ impl Manager {
             fetching: RefCell::default(),
             torrents,
             torrenting: RefCell::default(),
+            usenetting: RefCell::default(),
             detector: RefCell::default(),
             detector_timeout: RefCell::default(),
             next: Cell::new(1),
@@ -288,7 +303,8 @@ impl Manager {
     /// Download `url` into `path`: its video or audio with yt-dlp
     /// (`choice` video, audio), the file itself (file), or a torrent
     /// (torrent: a magnet link, or a .torrent file's address or path; it
-    /// goes into `path`'s folder).
+    /// goes into `path`'s folder), or an NZB (usenet: its address or path;
+    /// into the folder `path`).
     pub fn fetch(&self, url: &str, choice: &str, path: &Path) -> Result<String, String> {
         self.fetch_from(url, &[], choice, path)
     }
@@ -315,6 +331,7 @@ impl Manager {
             {
                 Source::Torrent
             }
+            "usenet" if web || url.starts_with('/') || url.starts_with("file://") => Source::Usenet,
             other => {
                 return Err(format!(
                     "\"{other}\" is not something Downloads fetches itself"
@@ -342,6 +359,18 @@ impl Manager {
         mirrors: &[String],
         done: impl FnOnce(Inspection) + 'static,
     ) {
+        // an NZB needs a news server
+        let ready = self.news_server().is_some();
+        let done = move |mut i: Inspection| {
+            if !ready && i.offers.iter().any(|o| o.id == "usenet") {
+                i.offers.retain(|o| o.id != "usenet");
+                i.note = Some(
+                    "This is a Usenet download. Add your news server in Settings → Apps → Downloads first."
+                        .into(),
+                );
+            }
+            done(i)
+        };
         let Some((addr, mut extra)) = address::parse_many(input) else {
             return done(Inspection {
                 url: input.trim().to_string(),
@@ -406,6 +435,8 @@ impl Manager {
                     files: 0,
                 },
             ),
+            // a folder of its own, for its files
+            "usenet" => free_path(folder, &offer.name),
             _ => folder.join(&offer.name),
         };
         let mirrors = if offer.id == "file" { mirrors } else { &[] };
@@ -565,6 +596,107 @@ impl Manager {
     }
 
     // -----------------------------------------------------------------------
+    // Usenet
+
+    /// Is a news server set up in Settings?
+    pub fn news_server(&self) -> Option<crate::nntp::Server> {
+        crate::nntp::Server::load(&self.cfg.settings_path)
+    }
+
+    fn start_usenet(&self, id: &str) {
+        let Some(job) = self.job(id) else { return };
+        let Some(server) = self.news_server() else {
+            return self.change(id, |j| {
+                fail(
+                    j,
+                    "No news server is set up: add yours in Settings → Downloads",
+                )
+            });
+        };
+        let progress = usenet::start(&job.url, &job.path, server, self.cfg.usenet.clone());
+        self.usenetting
+            .borrow_mut()
+            .insert(id.to_string(), (progress, (0, std::time::Instant::now())));
+        self.change(id, |j| j.preparing = true);
+        let (weak, id) = (self.weak(), id.to_string());
+        glib::timeout_add_local(std::time::Duration::from_millis(300), move || {
+            match weak.upgrade() {
+                Some(m) if m.usenet_tick(&id) => glib::ControlFlow::Continue,
+                _ => glib::ControlFlow::Break,
+            }
+        });
+    }
+
+    /// Read a Usenet download's progress; false when it is over.
+    fn usenet_tick(&self, id: &str) -> bool {
+        let (p, speed) = {
+            let mut u = self.usenetting.borrow_mut();
+            let Some((p, last)) = u.get_mut(id) else {
+                return false;
+            };
+            let received = p.received.load(Ordering::Relaxed);
+            let now = std::time::Instant::now();
+            let dt = now.duration_since(last.1).as_secs_f64();
+            let speed = if dt > 0.0 {
+                ((received - last.0) as f64 / dt) as i64
+            } else {
+                0
+            };
+            *last = (received, now);
+            (p.clone(), speed)
+        };
+        let result = p.take_result();
+        let over = result.is_some();
+        if over {
+            self.usenetting.borrow_mut().remove(id);
+        }
+        let cancelled = p.cancel.load(Ordering::Relaxed);
+        let received = p.received.load(Ordering::Relaxed);
+        let total = p.total.load(Ordering::Relaxed);
+        let stage = match p.stage() {
+            usenet::Stage::Downloading => "",
+            usenet::Stage::Repairing => "Repairing…",
+            usenet::Stage::Unpacking => "Unpacking…",
+        };
+        self.change(id, |j| {
+            j.preparing = p.title().is_none() && !over;
+            j.received = received;
+            if total > 0 {
+                j.total = total.max(received);
+            }
+            j.sources = p.connections.load(Ordering::Relaxed);
+            j.speed = if j.speed > 0 {
+                (j.speed * 3 + speed) / 4
+            } else {
+                speed
+            };
+            j.stage = if over {
+                String::new()
+            } else {
+                stage.to_string()
+            };
+            match result {
+                None => {}
+                Some(_) if cancelled => {
+                    j.speed = 0;
+                    j.state = State::Cancelled
+                }
+                Some(Ok(path)) => {
+                    j.speed = 0;
+                    j.total = received;
+                    j.path = path;
+                    j.state = State::Done;
+                }
+                Some(Err(e)) => {
+                    j.speed = 0;
+                    fail(j, &e)
+                }
+            }
+        });
+        !over
+    }
+
+    // -----------------------------------------------------------------------
     // yt-dlp
 
     fn start(&self, id: &str) {
@@ -572,6 +704,7 @@ impl Manager {
         match job.source {
             Source::File => return self.start_file(id),
             Source::Torrent => return self.start_torrent(id, false),
+            Source::Usenet => return self.start_usenet(id),
             _ => {}
         }
         let tool = self.cfg.ytdlp.clone();
@@ -805,6 +938,11 @@ impl Manager {
                     p.cancel.store(true, Ordering::Relaxed);
                 }
             }
+            Source::Usenet => {
+                if let Some((p, _)) = self.usenetting.borrow().get(id) {
+                    p.cancel.store(true, Ordering::Relaxed);
+                }
+            }
             Source::Video | Source::Audio => {
                 if let Some(run) = self.runs.borrow_mut().get_mut(id) {
                     run.cancelled = true;
@@ -857,6 +995,7 @@ impl Manager {
             .borrow()
             .keys()
             .chain(self.fetching.borrow().keys())
+            .chain(self.usenetting.borrow().keys())
             .cloned()
             .collect();
         for id in ids {

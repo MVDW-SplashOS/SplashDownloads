@@ -1,0 +1,52 @@
+{
+  "api": 1,
+  "groups": [
+    {
+      "title": "Usenet",
+      "description": "The news server NZB files download from: your Usenet provider gives its address, your user name and password, and how many connections you may use at once.",
+      "settings": [
+        {
+          "key": "usenet-server",
+          "type": "text",
+          "title": "News Server",
+          "subtitle": "For example news.example.com"
+        },
+        {
+          "key": "usenet-tls",
+          "type": "switch",
+          "title": "Encrypted Connection",
+          "subtitle": "TLS: nobody between you and the server sees what you download",
+          "default": true
+        },
+        {
+          "key": "usenet-port",
+          "type": "number",
+          "title": "Port",
+          "subtitle": "563 for an encrypted connection, 119 without",
+          "min": 1,
+          "max": 65535,
+          "default": 563
+        },
+        {
+          "key": "usenet-user",
+          "type": "text",
+          "title": "User Name"
+        },
+        {
+          "key": "usenet-password",
+          "type": "password",
+          "title": "Password"
+        },
+        {
+          "key": "usenet-connections",
+          "type": "number",
+          "title": "Connections",
+          "subtitle": "At most as many as your account allows",
+          "min": 1,
+          "max": 50,
+          "default": 8
+        }
+      ]
+    }
+  ]
+}

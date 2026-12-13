@@ -21,6 +21,8 @@ pub enum Source {
     File,
     /// a magnet link or .torrent (librqbit)
     Torrent,
+    /// an NZB: articles from the news server (usenet.rs)
+    Usenet,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +74,9 @@ pub struct Job {
     /// checking the checksum, or a torrent getting its details
     #[serde(skip)]
     pub preparing: bool,
+    /// what it is doing after downloading (Usenet: repairing, unpacking)
+    #[serde(skip)]
+    pub stage: String,
 }
 
 impl Job {
@@ -92,6 +97,7 @@ impl Job {
             mirrors: Vec::new(),
             sources: 0,
             preparing: false,
+            stage: String::new(),
         }
     }
 
@@ -104,8 +110,10 @@ impl Job {
     /// The line under the name.
     pub fn status(&self) -> String {
         match self.state {
+            State::Running if !self.stage.is_empty() => self.stage.clone(),
             State::Running if self.preparing => match self.source {
                 Source::Torrent => "Getting the torrent’s details…".into(),
+                Source::Usenet => "Reading the NZB file…".into(),
                 _ => "Checking the file…".into(),
             },
             State::Running => {
@@ -122,6 +130,9 @@ impl Job {
                         (Source::File, n) if n > 1 => s.push_str(&format!(" from {n} mirrors")),
                         (Source::Torrent, 1) => s.push_str(" from 1 peer"),
                         (Source::Torrent, n) if n > 1 => s.push_str(&format!(" from {n} peers")),
+                        (Source::Usenet, n) if n > 0 => {
+                            s.push_str(&format!(" over {n} connections"))
+                        }
                         _ => {}
                     }
                     if self.total > self.received {

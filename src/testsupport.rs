@@ -125,3 +125,117 @@ pub fn seed(dir: &Path) -> (tokio::runtime::Runtime, SocketAddr, String, Vec<u8>
         bytes,
     )
 }
+
+/// A test news server: `articles` are (message id, body lines), served
+/// with BODY (dot-stuffed); with `login`, AUTHINFO must give it. Returns
+/// its address and how many connections are open right now.
+pub fn news_server(
+    articles: Vec<Article>,
+    login: Option<(&str, &str)>,
+) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::AtomicUsize;
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let articles: Arc<std::collections::HashMap<String, Vec<Vec<u8>>>> =
+        Arc::new(articles.into_iter().collect());
+    let login = login.map(|(u, p)| (u.to_string(), p.to_string()));
+    let open = Arc::new(AtomicUsize::new(0));
+    let open2 = open.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { return };
+            let (articles, login, open) = (articles.clone(), login.clone(), open2.clone());
+            std::thread::spawn(move || {
+                open.fetch_add(1, Ordering::SeqCst);
+                let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+                let _ = s.write_all(b"200 test news server ready\r\n");
+                let mut user = String::new();
+                let mut in_ = login.is_none();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let l = line.trim_end();
+                    let reply: Vec<u8> = if let Some(u) = l.strip_prefix("AUTHINFO USER ") {
+                        user = u.to_string();
+                        b"381 password please\r\n".to_vec()
+                    } else if let Some(p) = l.strip_prefix("AUTHINFO PASS ") {
+                        match &login {
+                            Some((u, pw)) if *u == user && pw == p => {
+                                in_ = true;
+                                b"281 welcome\r\n".to_vec()
+                            }
+                            _ => b"481 no\r\n".to_vec(),
+                        }
+                    } else if l == "QUIT" {
+                        let _ = s.write_all(b"205 bye\r\n");
+                        break;
+                    } else if !in_ {
+                        b"480 log in first\r\n".to_vec()
+                    } else if let Some(id) =
+                        l.strip_prefix("BODY <").and_then(|x| x.strip_suffix('>'))
+                    {
+                        match articles.get(id) {
+                            None => b"430 no such article\r\n".to_vec(),
+                            Some(lines) => {
+                                let mut out = format!("222 0 <{id}>\r\n").into_bytes();
+                                for line in lines {
+                                    if line.starts_with(b".") {
+                                        out.push(b'.');
+                                    }
+                                    out.extend_from_slice(line);
+                                    out.extend_from_slice(b"\r\n");
+                                }
+                                out.extend_from_slice(b".\r\n");
+                                out
+                            }
+                        }
+                    } else {
+                        b"500 what?\r\n".to_vec()
+                    };
+                    if s.write_all(&reply).is_err() {
+                        break;
+                    }
+                }
+                open.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (addr, open)
+}
+
+/// A news article: its message id and body lines.
+pub type Article = (String, Vec<Vec<u8>>);
+
+/// Post `files` (name, contents) as yEnc articles of `seg` bytes: the
+/// articles (for [`news_server`]), and the NZB that lists them.
+pub fn post(files: Vec<(String, Vec<u8>)>, seg: usize) -> (Vec<Article>, String) {
+    let mut articles = Vec::new();
+    let mut nzb = String::from(
+        "<?xml version=\"1.0\"?>\n<nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n",
+    );
+    for (fi, (name, data)) in files.iter().enumerate() {
+        let parts: Vec<&[u8]> = data.chunks(seg).collect();
+        nzb.push_str(&format!(
+            "<file poster=\"t\" date=\"1\" subject=\"[{}] - &quot;{name}&quot; yEnc (1/{})\"><groups><group>alt.binaries.test</group></groups><segments>\n",
+            fi + 1,
+            parts.len()
+        ));
+        for (j, part) in parts.iter().enumerate() {
+            let id = format!("f{fi}s{j}@test");
+            let place = Some((j as u32 + 1, parts.len() as u32, (j * seg) as u64));
+            let lines = crate::yenc::encode(name, data.len() as u64, place, part);
+            let bytes: usize = lines.iter().map(|l| l.len() + 2).sum();
+            nzb.push_str(&format!(
+                "<segment bytes=\"{bytes}\" number=\"{}\">{id}</segment>\n",
+                j + 1
+            ));
+            articles.push((id, lines));
+        }
+        nzb.push_str("</segments></file>\n");
+    }
+    nzb.push_str("</nzb>\n");
+    (articles, nzb)
+}

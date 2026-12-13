@@ -34,7 +34,7 @@ fn agent() -> ureq::Agent {
         .build()
 }
 
-fn get(url: &str) -> Result<ureq::Response, String> {
+pub(crate) fn get(url: &str) -> Result<ureq::Response, String> {
     call(agent().get(url))
 }
 
@@ -288,7 +288,7 @@ pub fn percent_decode(s: &str) -> String {
 }
 
 /// No folders, no hidden files, nothing empty.
-fn safe_name(name: &str) -> Option<String> {
+pub fn safe_name(name: &str) -> Option<String> {
     let name: String = name
         .chars()
         .map(|c| {
@@ -370,6 +370,8 @@ pub struct Found {
     pub head: Head,
     /// it is a .torrent file with these contents
     pub torrent: Option<crate::torrent::Details>,
+    /// it is an NZB file
+    pub nzb: Option<crate::nzb::Nzb>,
     /// it is a Metalink file
     pub metalink: bool,
     pub mirrors: Vec<MirrorCheck>,
@@ -442,6 +444,15 @@ pub fn examine(url: &str, extra: &[String]) -> Result<Found, String> {
             .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
         found.torrent = crate::torrent::details_of_file(&bytes).ok();
+        found.head = head;
+    } else if crate::nzb::is_nzb(&head.mime, &head.name) {
+        let mut bytes = Vec::new();
+        get(&head.url)?
+            .into_reader()
+            .take(64 << 20)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        found.nzb = crate::nzb::parse(&String::from_utf8_lossy(&bytes)).ok();
         found.head = head;
     } else {
         candidates.extend(head.mirrors.iter().cloned());

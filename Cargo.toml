@@ -33,6 +33,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
 quick-xml = "0.37"
 sha2 = "0.10"
 url = "2"
+rustls = "0.23"
+webpki-roots = "1"
+crc32fast = "1"
 
 [profile.release]
 lto = true

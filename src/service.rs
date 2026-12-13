@@ -6,7 +6,7 @@
 //! |---|---|
 //! | `Detect(s url) → a(sss)` | what the page can be saved as: (id, label, extension); the first is the suggestion. Ids: `video`, `audio` (yt-dlp), `file` (the URL is a file), `page`, `page-html` (the caller saves the page) |
 //! | `Plan(s url, s page_url, s file_name, s mime) → (s folder, b ask)` | where a download goes by the rules, and whether to show the save dialog |
-//! | `Fetch(s url, s choice, s path) → s id` | download `video` or `audio` with yt-dlp, the `file` over HTTP, or a `torrent` |
+//! | `Fetch(s url, s choice, s path) → s id` | download `video` or `audio` with yt-dlp, the `file` over HTTP, a `torrent`, or `usenet` (an NZB) |
 //! | `Track(s url, s page_url, s path, x total) → s id` | the caller downloads a file itself and reports with `Progress` |
 //! | `Progress(s id, x received, x total, x speed, s state)` | state: `running`, `done`, `failed`, `cancelled` |
 //! | `Show()` | show the window |

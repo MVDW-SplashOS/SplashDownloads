@@ -3141,18 +3141,21 @@ dependencies = [
 name = "splash-downloads"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "glib",
  "gtk4",
  "libadwaita",
  "libc",
  "librqbit",
  "quick-xml 0.37.5",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
  "ureq",
  "url",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

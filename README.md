@@ -19,6 +19,18 @@ in Rust with GTK 4 and libadwaita.
   stops sharing it and the files stay. *Retry* carries on from what is
   there. Opening a magnet link or `.torrent` file anywhere (the browser,
   Files) opens it in New Download.
+- **Usenet**: an NZB file (on the web or on this computer) downloads from
+  your news server, which you set up in Settings → Apps → Downloads (its
+  address, user name, password, and how many connections at once; the
+  password field shows dots, and the values file is readable only by you).
+  The articles come over several encrypted connections at once and are
+  decoded (yEnc, each checked against its CRC32) into a folder named after
+  the NZB. When articles are missing from the server, par2 repairs the
+  files: Downloads fetches only as many recovery volumes as par2 says it
+  needs. Archives (RAR, 7z, ZIP, in volumes too) are then unpacked with
+  7-Zip, and the archives and par2 files are removed. A password for the
+  archives comes from the NZB, or from its name as posters give it:
+  `Name{{password}}.nzb`.
 - **Parallel downloads from mirrors**: a big file (4 MB and up) whose server
   sends it in pieces downloads over several connections at once. With
   mirrors, the pieces come from all of them, so several slow mirrors make
@@ -41,8 +53,9 @@ in Rust with GTK 4 and libadwaita.
 - Click a finished download to open it. A notification says when one ends.
 
 SplashOS ships yt-dlp (`/usr/bin/yt-dlp`), ffmpeg (joins video and audio
-streams), QuickJS and yt-dlp-ejs (YouTube's JavaScript challenges) as
-packages of their own. Downloads assumes they are there. *Update Video
+streams), QuickJS and yt-dlp-ejs (YouTube's JavaScript challenges), and
+par2cmdline and 7-Zip (`7zz`, for Usenet downloads) as packages of their
+own. Downloads assumes they are there. *Update Video
 Support* in the menu keeps a per-user copy of yt-dlp
 (`~/.local/share/splash-downloads/yt-dlp`), because sites change faster than
 the system. The newer of the two copies is used.
@@ -55,6 +68,8 @@ the system. The newer of the two copies is used.
 | `src/parallel.rs` | one file in pieces, from several connections and mirrors |
 | `src/metalink.rs` | Metalink files (RFC 5854, and the older v3) |
 | `src/torrent.rs` | torrents, with librqbit in a tokio runtime of their own |
+| `src/usenet.rs` | NZB downloads: the articles, par2 repair, unpacking |
+| `src/nzb.rs`, `src/nntp.rs`, `src/yenc.rs` | NZB files, the news server (NNTP over TLS), yEnc |
 | `src/ytdlp.rs` | yt-dlp: finding it, its command lines, its output |
 | `src/rules.rs`, `src/jobs.rs`, `src/kind.rs` | rules, the history, file types |
 | `src/service.rs` | the D-Bus interface |
@@ -73,11 +88,11 @@ Flatpak app needs `--talk-name=com.splashos.Downloads`.
 |---|---|
 | `Detect(s url) → a(sss)` | what a page can be saved as: `(id, label, extension)`, the suggestion first. Ids: `video`, `audio` (Downloads fetches them), `file` (the address is a file), `page`, `page-html` (the caller saves the page) |
 | `Plan(s url, s page_url, s file_name, s mime) → (s folder, b ask)` | where a download goes by the rules, and whether to show a save dialog |
-| `Fetch(s url, s choice, s path) → s id` | Downloads fetches `video`, `audio` (yt-dlp), `file` (HTTP, from mirrors when it finds them) or `torrent` (a magnet link, or a `.torrent`'s address or path; into `path`'s folder) into `path`. For yt-dlp, a file name of `%(title)s.mp4` is named after the video |
+| `Fetch(s url, s choice, s path) → s id` | Downloads fetches `video`, `audio` (yt-dlp), `file` (HTTP, from mirrors when it finds them) or `torrent` (a magnet link, or a `.torrent`'s address or path; into `path`'s folder) or `usenet` (an NZB's address or path; into the folder `path`) into `path`. For yt-dlp, a file name of `%(title)s.mp4` is named after the video |
 | `Track(s url, s page_url, s path, x total) → s id` | the caller downloads a file itself and reports with `Progress` |
 | `Progress(s id, x received, x total, x speed, s state)` | state: `running`, `done`, `failed`, `cancelled`; -1 for an unknown total |
 | `Show()` | show the window |
-| `org.freedesktop.Application.Open(as uris, a{sv})` | open magnet links, `.torrent` and Metalink files in New Download (the browser hands magnet links over this way) |
+| `org.freedesktop.Application.Open(as uris, a{sv})` | open magnet links, `.torrent`, NZB and Metalink files in New Download (the browser hands magnet links over this way) |
 | signal `Cancel(s id)` | the user cancelled a tracked download: stop it |
 
 ## Building
@@ -115,7 +130,11 @@ covers the D-Bus calls, a yt-dlp download (a stand-in script), cancelling,
 the Cancel signal, the rule editor, and New Download for a video site, a file
 from a local server, a big file from three mirrors (one its server names,
 one added by hand, one with another file that is left out), and a magnet
-link from a seeder on 127.0.0.1. Without unsetting `WAYLAND_DISPLAY` its
+link from a seeder on 127.0.0.1, and an NZB from a news server on
+127.0.0.1 (first without a server set up). The library tests post a
+password-protected 7z in volumes with par2 files, lose an article, and
+check that it is repaired (with only the recovery volumes it needs) and
+unpacked; they need `7z` (or `7zz`) and `par2`. Without unsetting `WAYLAND_DISPLAY` its
 windows would open on your own desktop. Everything runs offline: the
 torrent tests turn off the DHT and trackers and name their seeder.
 

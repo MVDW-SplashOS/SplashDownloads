@@ -27,6 +27,8 @@ pub enum Address {
     /// a Metalink file on this computer (an absolute path): one file and
     /// its mirrors
     MetalinkFile(String),
+    /// an NZB file on this computer (an absolute path): a Usenet download
+    NzbFile(String),
     /// a scheme Downloads does not know (ftp:, …)
     Unsupported(String),
 }
@@ -36,7 +38,8 @@ impl Address {
     /// host ("example.com/file.zip") gets https://.
     pub fn parse(input: &str) -> Option<Address> {
         let s = input.trim();
-        if s.is_empty() || s.contains(char::is_whitespace) {
+        // a path on this computer may hold spaces; an address may not
+        if s.is_empty() || (s.contains(char::is_whitespace) && !s.starts_with('/')) {
             return None;
         }
         let lower = s.to_ascii_lowercase();
@@ -53,6 +56,8 @@ impl Address {
                 Some(Address::TorrentFile(path))
             } else if l.ends_with(".meta4") || l.ends_with(".metalink") {
                 Some(Address::MetalinkFile(path))
+            } else if l.ends_with(".nzb") {
+                Some(Address::NzbFile(path))
             } else {
                 None
             };
@@ -84,6 +89,7 @@ impl Address {
             | Address::Magnet(u)
             | Address::TorrentFile(u)
             | Address::MetalinkFile(u)
+            | Address::NzbFile(u)
             | Address::Unsupported(u) => u,
         }
     }
@@ -92,7 +98,7 @@ impl Address {
 /// One way to save an address.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offer {
-    /// video, audio (yt-dlp), file (HTTP), torrent
+    /// video, audio (yt-dlp), file (HTTP), torrent, usenet
     pub id: String,
     pub title: String,
     /// the line under the title
@@ -117,6 +123,9 @@ pub struct Inspection {
 /// once): the first, and the others as its mirrors. Only web addresses
 /// have mirrors.
 pub fn parse_many(input: &str) -> Option<(Address, Vec<String>)> {
+    if input.trim().starts_with('/') {
+        return Some((Address::parse(input)?, Vec::new()));
+    }
     let mut words = input.split_whitespace();
     let first = Address::parse(words.next()?)?;
     let mut mirrors = Vec::new();
@@ -150,6 +159,28 @@ fn torrent_offer(name: &str, size: i64, files: usize, detail: Option<String>) ->
         },
         name: name.into(),
     }
+}
+
+/// What an NZB downloads: (its name, about how big, how many files).
+pub fn usenet_offer(name: &str, size: i64, files: usize) -> Offer {
+    Offer {
+        id: "usenet".into(),
+        title: "Usenet".into(),
+        detail: format!(
+            "{name} — {}, {files} file{} from your news server",
+            crate::jobs::size(size),
+            if files == 1 { "" } else { "s" }
+        ),
+        kind: Kind::Other,
+        name: name.into(),
+    }
+}
+
+/// The offer for an NZB's contents.
+pub fn nzb_offer(nzb: &crate::nzb::Nzb, file_name: &str) -> Offer {
+    let (title, _) = crate::nzb::title_and_password(nzb, file_name);
+    let files = nzb.files.iter().filter(|f| !f.is_par2()).count();
+    usenet_offer(&title, nzb.size(), files)
 }
 
 fn host(url: &str) -> String {
@@ -203,6 +234,9 @@ pub fn web_offers(
             if let Some(t) = &f.torrent {
                 offers.push(torrent_offer(&t.name, t.size, t.files, None));
             }
+            if let Some(n) = &f.nzb {
+                offers.push(nzb_offer(n, &f.head.name));
+            }
             let h = &f.head;
             let kind = Kind::of(&h.name, &h.mime);
             let mut detail = h.name.clone();
@@ -225,6 +259,8 @@ pub fn web_offers(
                 id: "file".into(),
                 title: if f.torrent.is_some() {
                     "Torrent File".into()
+                } else if f.nzb.is_some() {
+                    "NZB File".into()
                 } else {
                     kind.noun().to_string()
                 },
@@ -263,6 +299,10 @@ pub fn other_offers(address: &Address) -> Option<Inspection> {
         {
             Ok(t) => (vec![torrent_offer(&t.name, t.size, t.files, None)], None),
             Err(e) => (Vec::new(), Some(format!("Cannot read this torrent: {e}"))),
+        },
+        Address::NzbFile(path) => match crate::usenet::read_nzb(path) {
+            Ok((n, name)) => (vec![nzb_offer(&n, &name)], None),
+            Err(e) => (Vec::new(), Some(e)),
         },
         Address::Unsupported(scheme) => (
             Vec::new(),
@@ -322,6 +362,18 @@ mod tests {
         assert_eq!(
             Address::parse("/home/x/Fedora.meta4"),
             Some(Address::MetalinkFile("/home/x/Fedora.meta4".into()))
+        );
+        assert_eq!(
+            parse_many("/home/x/My Photos.torrent\n"),
+            Some((
+                Address::TorrentFile("/home/x/My Photos.torrent".into()),
+                Vec::new()
+            ))
+        );
+        assert_eq!(Address::parse("/home/x/My Notes.txt"), None);
+        assert_eq!(
+            Address::parse("file:///home/x/Show%7B%7Bpw%7D%7D.NZB"),
+            Some(Address::NzbFile("/home/x/Show{{pw}}.NZB".into()))
         );
         assert_eq!(
             parse_many(" https://a/x.iso\nhttps://b/x.iso  c.org/x.iso"),

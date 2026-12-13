@@ -518,6 +518,49 @@ fn run(app: &App, root: &Path, seeded: &Seeded) {
         (450_000, "Done — 450 kB".to_string())
     );
 
+    // ---- New Download: an NZB, from a news server on this machine
+    let report: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+    let (articles, nzb) = testsupport::post(vec![("report.pdf".into(), report.clone())], 250_000);
+    let (news, _) = testsupport::news_server(articles, Some(("me", "pw")));
+    let base = root_dir(&home);
+    let nzb_path = base.join("Quarterly Report.nzb");
+    std::fs::write(&nzb_path, nzb).unwrap();
+    // no news server yet: it says where to add one
+    let nd = w.new_download(&nzb_path.display().to_string());
+    spin("the NZB note", || nd.inspection.borrow().is_some());
+    let i = nd.inspection.borrow().clone().unwrap();
+    assert!(
+        i.offers.is_empty() && i.note.unwrap().contains("Settings"),
+        "no server: a note"
+    );
+    nd.dialog.close();
+    let (host, port) = news.rsplit_once(':').unwrap();
+    std::fs::create_dir_all(base.join("settings")).unwrap();
+    std::fs::write(
+        base.join("settings/com.splashos.Downloads.json"),
+        format!(r#"{{"usenet-server": "{host}", "usenet-port": {port}, "usenet-tls": false, "usenet-user": "me", "usenet-password": "pw", "usenet-connections": 3}}"#),
+    )
+    .unwrap();
+    let nd = w.new_download(&format!("file://{}", nzb_path.display()).replace(' ', "%20"));
+    spin("the Usenet offer", || nd.inspection.borrow().is_some());
+    assert_eq!(titles(&nd), ["Usenet"]);
+    assert!(nd.choices.borrow()[0]
+        .0
+        .detail
+        .starts_with("Quarterly Report — "));
+    nd.start();
+    let folder = home.join("Downloads/Quarterly Report");
+    spin("the Usenet download", || {
+        w.manager
+            .history
+            .borrow()
+            .jobs
+            .first()
+            .is_some_and(|j| j.state == State::Done && j.path == folder)
+    });
+    assert_eq!(std::fs::read(folder.join("report.pdf")).unwrap(), report);
+    assert_eq!(w.manager.history.borrow().jobs[0].total, 700_000);
+
     // ---- New Download: what it cannot fetch
     let nd = w.new_download("ftp://example.com/x");
     spin("the note", || nd.inspection.borrow().is_some());
@@ -584,6 +627,7 @@ fn main() {
     let ytdlp = script(&root, "yt-dlp", YTDLP);
     let detect = script(&root, "detect", DETECT);
     let state = root.join("state");
+    let settings = root.join("settings");
 
     // a torrent shared on this machine only
     let photos = root.join("seed/photos");
@@ -624,6 +668,8 @@ fn main() {
             local_discovery: false,
             peers: vec![seeder],
         },
+        settings_path: settings.join("com.splashos.Downloads.json"),
+        usenet: Default::default(),
     };
     let app = App::new(ID, gio::ApplicationFlags::empty(), cfg);
     let failed = Rc::new(std::cell::Cell::new(true));

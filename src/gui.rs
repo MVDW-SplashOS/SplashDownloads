@@ -406,7 +406,8 @@ impl Window {
             Source::Video => Kind::Video,
             Source::Audio => Kind::Audio,
             Source::File => Kind::of(&job.name(), ""),
-            Source::Torrent if job.path.is_dir() => Kind::Other,
+            Source::Torrent | Source::Usenet if job.path.is_dir() => Kind::Other,
+            Source::Usenet => Kind::Other,
             Source::Torrent => Kind::of(&job.name(), ""),
             Source::Browser => Kind::of(&job.name(), ""),
         };
