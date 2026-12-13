@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=com.splashos.Downloads
+Exec=/usr/bin/splash-downloads --gapplication-service

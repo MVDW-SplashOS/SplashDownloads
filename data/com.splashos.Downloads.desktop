@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Downloads
+Comment=Files, videos and music you download, and the rules where they go
+Exec=splash-downloads
+Icon=com.splashos.Downloads
+Terminal=false
+Categories=GTK;Network;FileTransfer;
+Keywords=download;video;youtube;yt-dlp;music;save;rules;
+StartupNotify=true
+DBusActivatable=true

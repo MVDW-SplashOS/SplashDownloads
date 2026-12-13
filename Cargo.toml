@@ -1,0 +1,34 @@
+[package]
+name = "splash-downloads"
+version = "0.1.0"
+edition = "2021"
+description = "SplashOS Downloads: the download manager, with rules for where files go and yt-dlp for video and audio"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/MVDW-SplashOS/SplashDownloads"
+
+[lib]
+name = "splash_downloads"
+path = "src/lib.rs"
+
+[[bin]]
+name = "splash-downloads"
+path = "src/main.rs"
+
+# GTK must own the main thread: the GUI tests bring their own main()
+[[test]]
+name = "gui"
+path = "tests/gui.rs"
+harness = false
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.9", features = ["v4_12"] }
+adw = { package = "libadwaita", version = "0.7", features = ["v1_5"] }
+glib = { version = "0.20", features = ["v2_72"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+ureq = { version = "2", default-features = false, features = ["tls"] }
+
+[profile.release]
+lto = true
+strip = true
