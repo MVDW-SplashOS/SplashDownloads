@@ -56,7 +56,7 @@ impl Window {
     /// Show New Download, with `text` (or an address on the clipboard).
     pub fn new_download(self: &Rc<Self>, text: &str) -> Rc<NewDownload> {
         let address = adw::EntryRow::builder()
-            .title("Web address, magnet link or torrent")
+            .title("Web address, magnet link, torrent or NZB")
             .input_purpose(gtk::InputPurpose::Url)
             .activates_default(false)
             .build();
