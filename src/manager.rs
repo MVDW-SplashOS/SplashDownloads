@@ -1182,7 +1182,7 @@ pub fn show_in_folder(path: &Path) {
     );
 }
 
-/// Whether SplashBrowser runs (it does its own downloads).
+/// Whether Surf (the browser) runs (it does its own downloads).
 fn browser_running() -> bool {
     let Ok(conn) = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>) else {
         return false;
@@ -1192,7 +1192,7 @@ fn browser_running() -> bool {
         "/org/freedesktop/DBus",
         "org.freedesktop.DBus",
         "NameHasOwner",
-        Some(&("com.splashos.Browser",).to_variant()),
+        Some(&("com.splashos.Surf",).to_variant()),
         Some(glib::VariantTy::new("(b)").expect("a type")),
         gio::DBusCallFlags::NONE,
         2000,

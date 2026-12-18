@@ -47,7 +47,7 @@ in Rust with GTK 4 and libadwaita.
   when done. A rule fits by site (`youtube.com`, `*.example.com`) and by
   file type. Out of the box, videos go to `~/Videos`, music to `~/Music`,
   and everything else to `~/Downloads`.
-- **The browser**: SplashBrowser asks Downloads where a file goes, reports
+- **The browser**: Surf (the browser) asks Downloads where a file goes, reports
   its progress here, and stops, pauses and goes on when you tell it to here.
   A download that failed or was cut off by closing the browser goes on from
   where it stopped with *Go On* (the browser must be open). Its `Ctrl+S` offers
