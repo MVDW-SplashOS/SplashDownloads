@@ -29,6 +29,8 @@ pub enum Source {
 #[serde(rename_all = "lowercase")]
 pub enum State {
     Running,
+    /// a browser download the user paused
+    Paused,
     Done,
     Failed,
     Cancelled,
@@ -38,6 +40,7 @@ impl State {
     pub fn parse(s: &str) -> Option<State> {
         Some(match s {
             "running" => State::Running,
+            "paused" => State::Paused,
             "done" => State::Done,
             "failed" => State::Failed,
             "cancelled" => State::Cancelled,
@@ -143,6 +146,14 @@ impl Job {
                     }
                 }
                 s
+            }
+            State::Paused => {
+                let done = if self.total > 0 {
+                    format!("{} of {}", size(self.received), size(self.total))
+                } else {
+                    size(self.received)
+                };
+                format!("Paused — {done}")
             }
             State::Done => format!("Done — {}", size(self.total.max(self.received))),
             State::Failed if self.error.is_empty() => "Failed".into(),

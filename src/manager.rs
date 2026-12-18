@@ -114,8 +114,14 @@ struct Run {
     cancelled: bool,
 }
 
-/// Tells the app that downloads a tracked file to stop (the D-Bus signal).
-pub type CancelHook = Box<dyn Fn(&str)>;
+/// What to tell the app that downloads a tracked file (the D-Bus signals).
+pub enum BrowserSignal<'a> {
+    Cancel(&'a str),
+    Pause(&'a str),
+    Resume(&'a Job),
+}
+
+pub type CancelHook = Box<dyn Fn(BrowserSignal)>;
 
 pub struct Manager {
     pub cfg: Config,
@@ -133,7 +139,7 @@ pub struct Manager {
     next: Cell<u64>,
     app: RefCell<Option<gio::Application>>,
     holds: RefCell<HashMap<String, gio::ApplicationHoldGuard>>,
-    /// tells the browser to stop one of its downloads (the D-Bus signal)
+    /// tells the browser to stop, pause or go on with one of its downloads
     pub on_cancel: RefCell<Option<CancelHook>>,
     me: RefCell<Weak<Manager>>,
 }
@@ -296,6 +302,9 @@ impl Manager {
             j.state = state;
             if state == State::Failed && j.error.is_empty() {
                 j.error = "The browser stopped it".into();
+            }
+            if state == State::Running {
+                j.error.clear();
             }
         });
     }
@@ -912,15 +921,52 @@ impl Manager {
     // -----------------------------------------------------------------------
     // What the user does
 
+    /// Whether it can be paused now (the browser's downloads can).
+    pub fn can_pause(job: &Job) -> bool {
+        job.source == Source::Browser && job.state == State::Running
+    }
+
+    /// Pause a browser download (it confirms with a progress report).
+    pub fn pause(&self, id: &str) {
+        let Some(job) = self.job(id) else { return };
+        if !Self::can_pause(&job) {
+            return;
+        }
+        if let Some(f) = self.on_cancel.borrow().as_ref() {
+            f(BrowserSignal::Pause(id));
+        }
+    }
+
+    /// Go on with a paused or failed browser download, from where it
+    /// stopped: the browser does it (it reports progress), so it must run.
+    pub fn resume(&self, id: &str) {
+        let Some(job) = self.job(id) else { return };
+        if job.source != Source::Browser || !matches!(job.state, State::Paused | State::Failed) {
+            return;
+        }
+        if !browser_running() {
+            self.change(id, |j| {
+                j.state = State::Failed;
+                j.error = "Open the browser to go on with it".into();
+            });
+            return;
+        }
+        if let Some(f) = self.on_cancel.borrow().as_ref() {
+            f(BrowserSignal::Resume(&job));
+        }
+    }
+
     pub fn cancel(&self, id: &str) {
         let Some(job) = self.job(id) else { return };
-        if job.state != State::Running {
+        if job.state != State::Running
+            && !(job.state == State::Paused && job.source == Source::Browser)
+        {
             return;
         }
         match job.source {
             Source::Browser => {
                 if let Some(f) = self.on_cancel.borrow().as_ref() {
-                    f(id);
+                    f(BrowserSignal::Cancel(id));
                 }
                 // the browser confirms with a progress report; without a
                 // browser it is over anyway
@@ -955,7 +1001,11 @@ impl Manager {
     /// Start a failed or cancelled download of our own again.
     pub fn retry(&self, id: &str) {
         let Some(job) = self.job(id) else { return };
-        if job.state == State::Running || job.source == Source::Browser {
+        if job.source == Source::Browser {
+            // the browser goes on from where it stopped
+            return self.resume(id);
+        }
+        if job.state == State::Running {
             return;
         }
         if let Some(app) = self.app.borrow().as_ref() {
@@ -1130,4 +1180,25 @@ pub fn show_in_folder(path: &Path) {
             );
         },
     );
+}
+
+/// Whether SplashBrowser runs (it does its own downloads).
+fn browser_running() -> bool {
+    let Ok(conn) = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>) else {
+        return false;
+    };
+    conn.call_sync(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "NameHasOwner",
+        Some(&("com.splashos.Browser",).to_variant()),
+        Some(glib::VariantTy::new("(b)").expect("a type")),
+        gio::DBusCallFlags::NONE,
+        2000,
+        None::<&gio::Cancellable>,
+    )
+    .ok()
+    .and_then(|v| v.get::<(bool,)>())
+    .is_some_and(|(b,)| b)
 }

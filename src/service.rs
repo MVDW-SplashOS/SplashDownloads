@@ -8,11 +8,14 @@
 //! | `Plan(s url, s page_url, s file_name, s mime) → (s folder, b ask)` | where a download goes by the rules, and whether to show the save dialog |
 //! | `Fetch(s url, s choice, s path) → s id` | download `video` or `audio` with yt-dlp, the `file` over HTTP, a `torrent`, or `usenet` (an NZB) |
 //! | `Track(s url, s page_url, s path, x total) → s id` | the caller downloads a file itself and reports with `Progress` |
-//! | `Progress(s id, x received, x total, x speed, s state)` | state: `running`, `done`, `failed`, `cancelled` |
+//! | `Progress(s id, x received, x total, x speed, s state)` | state: `running`, `paused`, `done`, `failed` (it can go on), `cancelled` |
 //! | `Show()` | show the window |
 //! | signal `Cancel(s id)` | the user cancelled a tracked download: stop it |
+//! | signal `Pause(s id)` | the user paused it |
+//! | signal `Resume(s id, s url, s path, x total)` | go on with a paused or failed one, from where it stopped (also one from an earlier run of the caller: the rest of `url` into `path`) |
 
 use crate::jobs::State;
+use crate::manager::BrowserSignal;
 use crate::manager::Manager;
 use gtk::{gio, glib, prelude::*};
 use std::path::Path;
@@ -60,6 +63,15 @@ const XML: &str = r#"<node>
     <signal name="Cancel">
       <arg name="id" type="s"/>
     </signal>
+    <signal name="Pause">
+      <arg name="id" type="s"/>
+    </signal>
+    <signal name="Resume">
+      <arg name="id" type="s"/>
+      <arg name="url" type="s"/>
+      <arg name="path" type="s"/>
+      <arg name="total" type="x"/>
+    </signal>
   </interface>
 </node>"#;
 
@@ -79,11 +91,25 @@ pub fn register(
         .lookup_interface(IFACE)
         .expect("the interface is in the XML");
 
-    // the Cancel signal, for downloads the caller does itself
+    // the Cancel, Pause and Resume signals, for downloads the caller does itself
     let (c, p) = (conn.clone(), path.to_string());
-    *manager.on_cancel.borrow_mut() = Some(Box::new(move |id: &str| {
-        if let Err(e) = c.emit_signal(None, &p, IFACE, "Cancel", Some(&(id,).to_variant())) {
-            eprintln!("splash-downloads: cannot send Cancel: {e}");
+    *manager.on_cancel.borrow_mut() = Some(Box::new(move |signal: BrowserSignal| {
+        let (name, args) = match signal {
+            BrowserSignal::Cancel(id) => ("Cancel", (id,).to_variant()),
+            BrowserSignal::Pause(id) => ("Pause", (id,).to_variant()),
+            BrowserSignal::Resume(job) => (
+                "Resume",
+                (
+                    job.id.as_str(),
+                    job.url.as_str(),
+                    job.path.display().to_string(),
+                    job.total,
+                )
+                    .to_variant(),
+            ),
+        };
+        if let Err(e) = c.emit_signal(None, &p, IFACE, name, Some(&args)) {
+            eprintln!("splash-downloads: cannot send {name}: {e}");
         }
     }));
 

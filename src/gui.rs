@@ -27,6 +27,8 @@ pub struct JobRow {
     pub status: gtk::Label,
     pub progress: gtk::ProgressBar,
     pub cancel: gtk::Button,
+    /// pause, or resume a paused one (the browser's downloads)
+    pub pause: gtk::Button,
     pub retry: gtk::Button,
     pub folder: gtk::Button,
 }
@@ -355,6 +357,7 @@ impl Window {
             b
         };
         let cancel = button("process-stop-symbolic", "Cancel");
+        let pause = button("media-playback-pause-symbolic", "Pause");
         let retry = button("view-refresh-symbolic", "Try Again");
         let folder = button("folder-open-symbolic", "Show in Folder");
         let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 12);
@@ -364,14 +367,14 @@ impl Window {
         hbox.set_margin_end(8);
         hbox.append(&icon);
         hbox.append(&text);
-        for b in [&cancel, &retry, &folder] {
+        for b in [&pause, &cancel, &retry, &folder] {
             hbox.append(b);
         }
         let row = gtk::ListBoxRow::builder()
             .child(&hbox)
             .activatable(false)
             .build();
-        for (b, what) in [(&cancel, 0), (&retry, 1), (&folder, 2)] {
+        for (b, what) in [(&cancel, 0), (&retry, 1), (&folder, 2), (&pause, 3)] {
             let (weak, id) = (Rc::downgrade(self), job.id.clone());
             b.connect_clicked(move |_| {
                 let Some(w) = weak.upgrade() else { return };
@@ -381,6 +384,8 @@ impl Window {
                 match what {
                     0 => w.manager.cancel(&id),
                     1 => w.manager.retry(&id),
+                    3 if job.state == State::Paused => w.manager.resume(&id),
+                    3 => w.manager.pause(&id),
                     _ => manager::show_in_folder(&job.path),
                 }
             });
@@ -392,6 +397,7 @@ impl Window {
             status,
             progress,
             cancel,
+            pause,
             retry,
             folder,
         }
@@ -417,15 +423,33 @@ impl Window {
             .set_tooltip_text(Some(&job.path.display().to_string()));
         r.status.set_text(&job.status());
         let running = job.state == State::Running;
-        r.progress.set_visible(running);
+        let paused = job.state == State::Paused;
+        r.progress.set_visible(running || paused);
         match job.fraction() {
             Some(f) => r.progress.set_fraction(f),
             None if running => r.progress.pulse(),
             None => {}
         }
-        r.cancel.set_visible(running);
+        r.cancel.set_visible(running || paused);
+        r.pause.set_visible(paused || Manager::can_pause(&job));
+        let (icon, tip) = if paused {
+            ("media-playback-start-symbolic", "Resume")
+        } else {
+            ("media-playback-pause-symbolic", "Pause")
+        };
+        r.pause.set_icon_name(icon);
+        r.pause.set_tooltip_text(Some(tip));
+        // a browser download goes on from where it stopped
+        r.retry.set_visible(
+            matches!(job.state, State::Failed | State::Cancelled)
+                && !(job.source == Source::Browser && job.state == State::Cancelled),
+        );
         r.retry
-            .set_visible(!running && job.state != State::Done && job.source != Source::Browser);
+            .set_tooltip_text(Some(if job.source == Source::Browser && job.received > 0 {
+                "Go On"
+            } else {
+                "Try Again"
+            }));
         let there = job.state == State::Done && job.path.exists();
         r.folder.set_visible(there);
         // a finished download opens with a click

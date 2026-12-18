@@ -48,7 +48,9 @@ in Rust with GTK 4 and libadwaita.
   file type. Out of the box, videos go to `~/Videos`, music to `~/Music`,
   and everything else to `~/Downloads`.
 - **The browser**: SplashBrowser asks Downloads where a file goes, reports
-  its progress here, and stops when you cancel it here. Its `Ctrl+S` offers
+  its progress here, and stops, pauses and goes on when you tell it to here.
+  A download that failed or was cut off by closing the browser goes on from
+  where it stopped with *Go On* (the browser must be open). Its `Ctrl+S` offers
   *Video* and *Audio Only* on video sites next to saving the page.
 - Click a finished download to open it. A notification says when one ends.
 
@@ -90,10 +92,12 @@ Flatpak app needs `--talk-name=com.splashos.Downloads`.
 | `Plan(s url, s page_url, s file_name, s mime) → (s folder, b ask)` | where a download goes by the rules, and whether to show a save dialog |
 | `Fetch(s url, s choice, s path) → s id` | Downloads fetches `video`, `audio` (yt-dlp), `file` (HTTP, from mirrors when it finds them) or `torrent` (a magnet link, or a `.torrent`'s address or path; into `path`'s folder) or `usenet` (an NZB's address or path; into the folder `path`) into `path`. For yt-dlp, a file name of `%(title)s.mp4` is named after the video |
 | `Track(s url, s page_url, s path, x total) → s id` | the caller downloads a file itself and reports with `Progress` |
-| `Progress(s id, x received, x total, x speed, s state)` | state: `running`, `done`, `failed`, `cancelled`; -1 for an unknown total |
+| `Progress(s id, x received, x total, x speed, s state)` | state: `running`, `paused`, `done`, `failed` (it can go on), `cancelled`; -1 for an unknown total |
 | `Show()` | show the window |
 | `org.freedesktop.Application.Open(as uris, a{sv})` | open magnet links, `.torrent`, NZB and Metalink files in New Download (the browser hands magnet links over this way) |
 | signal `Cancel(s id)` | the user cancelled a tracked download: stop it |
+| signal `Pause(s id)` | the user paused a tracked download |
+| signal `Resume(s id, s url, s path, x total)` | go on with a paused or failed one from where it stopped (also one from an earlier run of the caller: the rest of `url` into `path`) |
 
 ## Building
 
