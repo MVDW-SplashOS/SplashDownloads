@@ -1,13 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Downloads: an arrow into a tray, in the style of Surf's icon -->
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#3584e4"/>
-      <stop offset="1" stop-color="#1c71d8"/>
-    </linearGradient>
+    <radialGradient id="g1" gradientUnits="userSpaceOnUse" cx="18" cy="22" r="122"><stop offset="0" stop-color="#74e3b0"/><stop offset="1" stop-color="#0f9f6e"/></radialGradient>
+    <linearGradient id="g2" gradientUnits="userSpaceOnUse" x1="35.2" y1="35.2" x2="97.6" y2="97.6"><stop offset="0" stop-color="#0a8259" stop-opacity="1"/><stop offset="1" stop-color="#45cf98" stop-opacity="1"/></linearGradient>
+    <filter id="g3" color-interpolation-filters="sRGB" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur in="SourceAlpha" stdDeviation="2.4"/><feOffset dx="-1" dy="1.5" result="o"/><feFlood flood-color="#003a26" flood-opacity="0.25"/><feComposite in2="o" operator="in"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+    <linearGradient id="g4" gradientUnits="userSpaceOnUse" x1="16" y1="83.2" x2="97.6" y2="30.4"><stop offset="0" stop-color="#dcfff0" stop-opacity="0.25"/><stop offset="1" stop-color="#dcfff0" stop-opacity="0.95"/></linearGradient>
+    <radialGradient id="g5" gradientUnits="userSpaceOnUse" cx="44" cy="74" r="58"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#9be8c8"/></radialGradient>
+    <filter id="g6" color-interpolation-filters="sRGB" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur in="SourceAlpha" stdDeviation="2.2"/><feOffset dx="-1" dy="2" result="o"/><feFlood flood-color="#003a26" flood-opacity="0.38"/><feComposite in2="o" operator="in"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+    <radialGradient id="g7" gradientUnits="userSpaceOnUse" cx="56" cy="34" r="52"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#a6ecce"/></radialGradient>
+    <filter id="g8" color-interpolation-filters="sRGB" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur in="SourceAlpha" stdDeviation="2.6"/><feOffset dx="-1.5" dy="2.5" result="o"/><feFlood flood-color="#003a26" flood-opacity="0.42"/><feComposite in2="o" operator="in"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>
   </defs>
-  <rect x="12" y="12" width="104" height="104" rx="24" fill="url(#bg)"/>
-  <rect x="12" y="92" width="104" height="24" rx="12" fill="#1a5fb4" opacity="0.6"/>
-  <path d="M64 28v46" stroke="#fff" stroke-width="12" stroke-linecap="round"/>
-  <path d="M42 56l22 22 22-22" fill="none" stroke="#fff" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="34" y="90" width="60" height="10" rx="5" fill="#fff"/>
+  <rect x="8" y="8" width="112" height="112" rx="23.6" fill="url(#g1)"/>
+  <circle cx="64" cy="64" r="48" fill="url(#g2)" filter="url(#g3)"/>
+  <path d="M21.62 86.53A48 48 0 0 1 100.77 33.15A5.04 5.04 0 0 1 93.05 39.63L88.15 34.7L82.48 30.67L76.17 27.63L69.38 25.69L62.29 24.93L55.09 25.4L47.97 27.13L41.14 30.12L34.84 34.32L29.27 39.68L24.65 46.07L21.17 53.32L19.01 61.25L18.31 69.61L19.16 78.14L21.62 86.53z" fill="url(#g4)"/>
+  <path d="M35 73v11a9 9 0 0 0 9 9h40a9 9 0 0 0 9-9V73" fill="none" stroke="url(#g5)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" filter="url(#g6)"/>
+  <path d="M57 34a7 7 0 0 1 14 0v18h8.500a4 4 0 0 1 3 6.700L67 76a4 4 0 0 1-6 0L45.500 58.700a4 4 0 0 1 3-6.700H57z" fill="url(#g7)" filter="url(#g8)"/>
 </svg>
