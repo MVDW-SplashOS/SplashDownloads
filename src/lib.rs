@@ -17,7 +17,7 @@ pub mod service;
 pub mod testsupport;
 pub mod torrent;
 pub mod usenet;
-// The shared SplashOS template (same file in every app): keep it verbatim.
-pub mod ui;
 pub mod yenc;
 pub mod ytdlp;
+
+pub use splash_ui as ui;

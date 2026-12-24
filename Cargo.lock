@@ -3152,10 +3152,21 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "splash-ui",
  "tokio",
  "ureq",
  "url",
  "webpki-roots 1.0.12",
+]
+
+[[package]]
+name = "splash-ui"
+version = "0.1.0"
+source = "git+https://github.com/MVDW-SplashOS/SplashKit#da867507de02746168debc79b55b9dacff74a953"
+dependencies = [
+ "glib",
+ "gtk4",
+ "libadwaita",
 ]
 
 [[package]]

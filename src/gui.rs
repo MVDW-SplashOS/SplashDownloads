@@ -64,7 +64,7 @@ pub fn run() -> glib::ExitCode {
         glib::ControlFlow::Break
     });
     app.connect_startup(|app| {
-        ui::about(app.upcast_ref(), APP_ID, "Downloads");
+        ui::about!(app.upcast_ref(), APP_ID, "Downloads");
         actions(app);
     });
     app.connect_activate(|app| show(app).window.present());

@@ -36,6 +36,7 @@ url = "2"
 rustls = "0.23"
 webpki-roots = "1"
 crc32fast = "1"
+splash-ui = { git = "https://github.com/MVDW-SplashOS/SplashKit" }
 
 [profile.release]
 lto = true

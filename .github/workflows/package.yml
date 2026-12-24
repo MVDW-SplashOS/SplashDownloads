@@ -38,15 +38,8 @@ jobs:
 
       - name: Vendor the crate dependencies
         run: |
-          cargo vendor --locked vendor > /dev/null
           mkdir -p .cargo
-          cat > .cargo/config.toml << 'EOF'
-          [source.crates-io]
-          replace-with = "vendored-sources"
-
-          [source.vendored-sources]
-          directory = "vendor"
-          EOF
+          cargo vendor --locked vendor > .cargo/config.toml
 
       - name: Verification build (offline, vendored)
         run: cargo build --release --offline
