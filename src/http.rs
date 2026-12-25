@@ -234,20 +234,41 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The parts of a header between the `;`, without the quotes: a quoted value
+/// may have a `;` in it, and `\"` is a quote.
+fn parameters(header: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut quoted = false;
+    let mut chars = header.chars().peekable();
+    while let Some(c) = chars.next() {
+        let part = parts.last_mut().expect("never empty");
+        match c {
+            '"' if quoted => quoted = false,
+            '"' if part.trim_end().ends_with('=') => quoted = true,
+            '\\' if quoted && matches!(chars.peek(), Some('"' | '\\')) => part.extend(chars.next()),
+            ';' if !quoted => parts.push(String::new()),
+            c => part.push(c),
+        }
+    }
+    parts
+}
+
 /// The file name a `Content-Disposition` header gives, made safe.
 pub fn disposition_name(header: &str) -> Option<String> {
     let mut plain = None;
-    for part in header.split(';').map(str::trim) {
+    for part in parameters(header) {
         let Some((key, value)) = part.split_once('=') else {
             continue;
         };
         match key.trim().to_ascii_lowercase().as_str() {
             // RFC 5987: filename*=UTF-8''na%20me.pdf, preferred
             "filename*" => {
-                let encoded = value.trim().splitn(3, '\'').nth(2)?;
-                return safe_name(&percent_decode(encoded));
+                let encoded = value.trim().splitn(3, '\'').nth(2);
+                if let Some(n) = encoded.and_then(|e| safe_name(&percent_decode(e))) {
+                    return Some(n);
+                }
             }
-            "filename" => plain = safe_name(value.trim().trim_matches('"')),
+            "filename" => plain = safe_name(value.trim()),
             _ => {}
         }
     }
@@ -300,7 +321,24 @@ pub fn safe_name(name: &str) -> Option<String> {
         })
         .collect();
     let name = name.trim().trim_start_matches('.').trim();
-    (!name.is_empty()).then(|| name.chars().take(200).collect())
+    (!name.is_empty()).then(|| shorten(name))
+}
+
+/// Disks take 255 bytes, not characters: with room for " (2)" and ".part".
+/// The extension stays.
+fn shorten(name: &str) -> String {
+    const LONGEST: usize = 240;
+    if name.len() <= LONGEST {
+        return name.into();
+    }
+    let dot = name.rfind('.').filter(|i| name.len() - i <= 16);
+    let dot = dot.map_or(name.len(), |i| name[..i].strip_suffix(".tar").map_or(i, str::len));
+    let (stem, ext) = name.split_at(dot);
+    let mut cut = LONGEST - ext.len();
+    while !stem.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{ext}", stem[..cut].trim_end())
 }
 
 /// One download in progress, shared with its thread.
@@ -604,6 +642,23 @@ mod tests {
             disposition_name("attachment; filename=\"../../etc/passwd\"").as_deref(),
             Some("_.._etc_passwd")
         );
+        // a ; or a quote in the name
+        assert_eq!(
+            disposition_name(r#"attachment; filename="a; b.pdf"; size=3"#).as_deref(),
+            Some("a; b.pdf")
+        );
+        assert_eq!(
+            disposition_name(r#"attachment; filename="the \"best\".pdf""#).as_deref(),
+            Some("the \"best\".pdf")
+        );
+        // a broken filename* leaves the other one
+        assert_eq!(
+            disposition_name("attachment; filename=a.txt; filename*=nonsense").as_deref(),
+            Some("a.txt")
+        );
+        // disks count 255 bytes, .part included; what kind it is stays
+        let long = safe_name(&format!("{}.tar.gz", "長".repeat(120))).unwrap();
+        assert!(long.len() <= 240 && long.ends_with(".tar.gz"), "{long}");
         assert_eq!(disposition_name("inline"), None);
         assert_eq!(
             name_from_url("https://example.com/files/My%20Song.mp3?x=1"),

@@ -199,7 +199,7 @@ fn worker(s: &Shared, index: usize, source: &str) {
 fn fetch_piece(s: &Shared, agent: &ureq::Agent, source: &str, p: &Piece) -> Result<(), String> {
     let from = p.have.load(Ordering::Relaxed);
     if from >= p.len {
-        p.done.store(true, Ordering::Relaxed);
+        finish(s, p);
         return Ok(());
     }
     let (a, b) = (p.start + from, p.start + p.len - 1);
@@ -241,10 +241,15 @@ fn fetch_piece(s: &Shared, agent: &ureq::Agent, source: &str, p: &Piece) -> Resu
                 .fetch_add((pos - before) as i64, Ordering::Relaxed);
         }
     }
+    finish(s, p);
+    Ok(())
+}
+
+/// The piece is complete. Two connections can find that out; it counts once.
+fn finish(s: &Shared, p: &Piece) {
     if !p.done.swap(true, Ordering::Relaxed) {
         s.left.fetch_sub(1, Ordering::Relaxed);
     }
-    Ok(())
 }
 
 /// The SHA-256 of a file, lowercase hex.
@@ -283,6 +288,34 @@ mod tests {
                 .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
                 .collect(),
         )
+    }
+
+    #[test]
+    fn a_piece_that_is_all_there_counts() {
+        // the last byte is written, but the connection that wrote it has not
+        // said so yet, when another one takes a copy of the piece
+        let dir = std::env::temp_dir().join(format!("splash-piece-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Shared {
+            pieces: vec![Piece {
+                start: 0,
+                len: 10,
+                have: AtomicU64::new(10),
+                done: AtomicBool::new(false),
+                copies: AtomicU32::new(1),
+            }],
+            queue: Mutex::default(),
+            file: File::create(dir.join("x")).unwrap(),
+            transfer: Transfer::new(),
+            alive: vec![AtomicU32::new(2)],
+            left: AtomicU64::new(1),
+            error: Mutex::new(None),
+        };
+        for _ in 0..2 {
+            fetch_piece(&s, &ureq::Agent::new(), "", &s.pieces[0]).unwrap();
+            assert_eq!(s.left.load(Ordering::Relaxed), 0, "counted once");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

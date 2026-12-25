@@ -272,11 +272,13 @@ pub fn site_matches(site: &str, host: &str) -> bool {
         .trim_start_matches("*.")
         .trim_start_matches('.')
         .to_ascii_lowercase();
-    // a URL pasted as site counts with its host
+    // a URL pasted as site counts with its host, also without the https://
     let site = if site.contains("://") {
         self::host(&site).unwrap_or_default()
+    } else if site.matches(':').count() > 1 {
+        site // IPv6
     } else {
-        site
+        self::host(&format!("https://{site}")).unwrap_or_default()
     };
     !site.is_empty() && (host == site || host.ends_with(&format!(".{site}")))
 }
@@ -309,6 +311,10 @@ mod tests {
         assert!(site_matches("youtube.com", "www.youtube.com"));
         assert!(site_matches("*.youtube.com", "m.youtube.com"));
         assert!(site_matches("https://github.com/x", "github.com"));
+        // copied from the address bar, without the https://
+        assert!(site_matches("github.com/", "github.com"));
+        assert!(site_matches("GitHub.com/MVDW-SplashOS", "github.com"));
+        assert!(site_matches("example.com:8080", "example.com"));
         assert!(!site_matches("tube.com", "youtube.com"));
         assert!(!site_matches("", "youtube.com"));
     }
